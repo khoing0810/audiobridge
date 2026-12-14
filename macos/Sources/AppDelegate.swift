@@ -53,6 +53,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupMenuBar()
         refreshAllPeerSinks()
 
+        let args = CommandLine.arguments
+        if args.contains("--auto-receive") && !pool.node.expose_sinks.isEmpty {
+            toggleReceive()
+        }
+        if args.contains("--auto-send"), selectedPeer != nil {
+            toggleSend()
+        }
+
         uiTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshUI()

@@ -236,6 +236,7 @@ impl AudioSink for VbanLoopbackSink {
 pub struct PipeWirePlaybackSink {
     sample_rate: u32,
     channels: u8,
+    latency_ms: u32,
     current_target: Option<String>,
     child: Child,
     stdin: Option<ChildStdin>,
@@ -248,7 +249,9 @@ impl PipeWirePlaybackSink {
         sample_rate: u32,
         channels: u8,
         target_sink: Option<&str>,
+        latency_ms: u32,
     ) -> Result<(Child, Option<ChildStdin>), EngineError> {
+        let clamped_latency = latency_ms.clamp(10, 200);
         let mut cmd = Command::new("pw-cat");
         cmd.arg("--playback")
             .arg("--format")
@@ -257,6 +260,10 @@ impl PipeWirePlaybackSink {
             .arg(sample_rate.to_string())
             .arg("--channels")
             .arg(channels.to_string())
+            .arg("--latency")
+            .arg(format!("{clamped_latency}ms"))
+            .arg("--properties")
+            .arg("media.name=AudioBridge")
             .arg("--raw");
 
         if let Some(sink) = target_sink {
@@ -274,16 +281,28 @@ impl PipeWirePlaybackSink {
         Ok((child, stdin))
     }
 
-    /// Spawns `pw-cat --playback` for raw interleaved S16LE playback.
+    /// Spawns `pw-cat --playback` for raw interleaved S16LE playback at 25 ms target latency.
     pub fn spawn(
         sample_rate: u32,
         channels: u8,
         target_sink: Option<&str>,
     ) -> Result<Self, EngineError> {
-        let (child, stdin) = Self::spawn_child(sample_rate, channels, target_sink)?;
+        Self::spawn_with_latency(sample_rate, channels, target_sink, 25)
+    }
+
+    /// Spawns `pw-cat --playback` with an explicit PipeWire target latency in milliseconds.
+    pub fn spawn_with_latency(
+        sample_rate: u32,
+        channels: u8,
+        target_sink: Option<&str>,
+        latency_ms: u32,
+    ) -> Result<Self, EngineError> {
+        let clamped = latency_ms.clamp(10, 200);
+        let (child, stdin) = Self::spawn_child(sample_rate, channels, target_sink, clamped)?;
         Ok(Self {
             sample_rate,
             channels,
+            latency_ms: clamped,
             current_target: target_sink.map(ToOwned::to_owned),
             child,
             stdin,
@@ -342,8 +361,12 @@ impl AudioSink for PipeWirePlaybackSink {
         }
 
         // Spawn the replacement first so a spawn failure does not break current audio.
-        let (new_child, new_stdin) =
-            Self::spawn_child(self.sample_rate, self.channels, Some(os_id))?;
+        let (new_child, new_stdin) = Self::spawn_child(
+            self.sample_rate,
+            self.channels,
+            Some(os_id),
+            self.latency_ms,
+        )?;
 
         self.stdin.take();
         let _ = self.child.kill();
