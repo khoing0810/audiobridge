@@ -49,7 +49,7 @@ You can install from source or from a prebuilt GitHub Release tarball. Both meth
    ./macos/install-app.sh
    ```
 
-By default, `./macos/install-app.sh` installs `AudioBridge.app` to `/Applications` (or `--install-dir`), installs the CLI to `~/.local/bin` (or `--bin-dir`), and registers a user LaunchAgent.
+By default, `./macos/install-app.sh` installs `AudioBridge.app` to `~/Applications` (or `--install-dir`), installs the CLI to `~/.local/bin` (or `--bin-dir`), and registers a `0600` user LaunchAgent.
 
 ### Option B: Install from a Prebuilt Release Tarball
 
