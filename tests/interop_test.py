@@ -1163,6 +1163,224 @@ def main() -> int:
             test_linux_installers_dry_run_and_validation,
         )
 
+        def test_macos_installer_dry_run_and_validation() -> str:
+            install_sh = str(REPO_ROOT / "macos" / "install-app.sh")
+
+            r_default = run_cmd(["bash", install_sh, "--dry-run"])
+            if r_default.returncode != 0:
+                raise AssertionError(f"default dry-run failed ({r_default.returncode}): {r_default.stderr.strip()}")
+            for expected_tok in ("com.audiobridge.app", "--auto-send", "--auto-receive", "KeepAlive", "RunAtLoad"):
+                if expected_tok not in r_default.stdout:
+                    raise AssertionError(f"default dry-run output missing {expected_tok!r}")
+
+            r_no_auto = run_cmd([
+                "bash", install_sh,
+                "--install-dir", str(tmp_dir / "Apps"),
+                "--bin-dir", str(tmp_dir / "bin"),
+                "--plist-path", str(tmp_dir / "com.audiobridge.app.plist"),
+                "--no-auto-send",
+                "--no-auto-receive",
+                "--skip-build",
+                "--dry-run",
+            ])
+            if r_no_auto.returncode != 0:
+                raise AssertionError(f"no-auto dry-run failed ({r_no_auto.returncode}): {r_no_auto.stderr.strip()}")
+            if "--auto-send" in r_no_auto.stdout or "--auto-receive" in r_no_auto.stdout:
+                raise AssertionError("--no-auto-send/--no-auto-receive still appeared in plist dry-run")
+
+            good_cmds = [
+                ["bash", install_sh, "--no-launchagent", "--dry-run"],
+                ["bash", install_sh, "--uninstall", "--dry-run"],
+            ]
+            for cmd in good_cmds:
+                r = run_cmd(cmd)
+                if r.returncode != 0:
+                    raise AssertionError(f"valid dry-run failed ({r.returncode}): {cmd} -> {r.stderr.strip()}")
+
+            bad_cmds = [
+                ["bash", install_sh, "--install-dir", "/tmp/<xml>bad", "--dry-run"],
+                ["bash", install_sh, "--bin-dir", "/tmp/bin;id", "--dry-run"],
+                ["bash", install_sh, "--plist-path", "/tmp/a\n/tmp/b.plist", "--dry-run"],
+                ["bash", install_sh, "--install-dir", "/tmp/../etc", "--dry-run"],
+                ["bash", install_sh, "--plist-path", "/tmp/$(id).plist", "--dry-run"],
+                ["bash", install_sh, "--plist-path", "/tmp/dir/", "--dry-run"],
+            ]
+            for cmd in bad_cmds:
+                r = run_cmd(cmd)
+                if r.returncode == 0:
+                    raise AssertionError(f"malicious/invalid macos/install-app.sh args unexpectedly succeeded: {cmd}")
+
+            return f"{2 + len(good_cmds)} valid dry-runs passed, {len(bad_cmds)} invalid/injection cases rejected"
+
+        run_case(
+            "6. CLI & Hardening",
+            "macos/install-app.sh dry-run & validation",
+            test_macos_installer_dry_run_and_validation,
+        )
+
+        def test_pair_peers_dry_run_pairing_and_validation() -> str:
+            pair_sh = str(REPO_ROOT / "scripts" / "pair-peers.sh")
+
+            good_dry_runs = [
+                [
+                    "bash", pair_sh,
+                    "--profile", "tailscale-e2e",
+                    "--local-id", "mac-host",
+                    "--local-name", "Mac Host",
+                    "--local-ip", "100.64.0.20",
+                    "--peer-id", "linux-host",
+                    "--peer-name", "Linux Host",
+                    "--peer-ip", "100.64.0.10",
+                    "--expose-sinks", "*",
+                    "--dry-run",
+                ],
+                [
+                    "bash", pair_sh,
+                    "--profile", "lan",
+                    "--local-id", "mac-host",
+                    "--local-ip", "192.168.1.42",
+                    "--peer-id", "linux-host",
+                    "--peer-ip", "192.168.1.50",
+                    "--ssh-target", "alice@192.168.1.50",
+                    "--configure-remote",
+                    "--dry-run",
+                ],
+            ]
+            for cmd in good_dry_runs:
+                r = run_cmd(cmd)
+                if r.returncode != 0:
+                    raise AssertionError(f"valid pair-peers dry-run failed ({r.returncode}): {cmd} -> {r.stderr.strip()}")
+                if "audiobridge ping" not in r.stdout or "audiobridge sinks" not in r.stdout:
+                    raise AssertionError(f"pair-peers dry-run missing verification commands: {cmd}")
+
+            # Local execution test into tmp_dir: verify 0600 key & pool.toml and zero key leak
+            pair_cfg = tmp_dir / "pair_pool.toml"
+            pair_key = tmp_dir / "pair_keys" / "linux-host.key"
+            r_exec = run_cmd([
+                "bash", pair_sh,
+                "--profile", "tailscale-e2e",
+                "--local-id", "mac-host",
+                "--local-name", "Mac Host",
+                "--local-ip", "100.64.0.20",
+                "--peer-id", "linux-host",
+                "--peer-name", "Linux Host",
+                "--peer-ip", "100.64.0.10",
+                "--config", str(pair_cfg),
+                "--key-file", str(pair_key),
+                "--audiobridge-bin", str(rust_bin),
+            ])
+            if r_exec.returncode != 0:
+                raise AssertionError(f"pair-peers local run failed ({r_exec.returncode}): {r_exec.stderr.strip()}")
+            if not pair_key.is_file() or not pair_cfg.is_file():
+                raise AssertionError("pair-peers did not create expected key file and pool.toml")
+            if stat.S_IMODE(os.stat(pair_key).st_mode) != 0o600:
+                raise AssertionError(f"pair-peers key mode != 0600: {oct(stat.S_IMODE(os.stat(pair_key).st_mode))}")
+            if stat.S_IMODE(os.stat(pair_cfg).st_mode) != 0o600:
+                raise AssertionError(f"pair-peers config mode != 0600: {oct(stat.S_IMODE(os.stat(pair_cfg).st_mode))}")
+            secret = pair_key.read_text(encoding="utf-8").strip()
+            combined = r_exec.stdout + "\n" + r_exec.stderr
+            if secret in combined or secret[:12] in combined:
+                raise AssertionError("pair-peers leaked secret key material to stdout/stderr!")
+
+            bad_cmds = [
+                # Non-CGNAT IP on tailscale-e2e
+                [
+                    "bash", pair_sh,
+                    "--profile", "tailscale-e2e",
+                    "--local-id", "mac-host", "--local-ip", "192.168.1.42",
+                    "--peer-id", "linux-host", "--peer-ip", "100.64.0.10",
+                    "--dry-run",
+                ],
+                # Wildcard 0.0.0.0 on lan
+                [
+                    "bash", pair_sh,
+                    "--profile", "lan",
+                    "--local-id", "mac-host", "--local-ip", "0.0.0.0",
+                    "--peer-id", "linux-host", "--peer-ip", "192.168.1.50",
+                    "--dry-run",
+                ],
+                # Unsupported profile
+                [
+                    "bash", pair_sh,
+                    "--profile", "tailscale-vban",
+                    "--local-id", "mac-host", "--local-ip", "100.64.0.20",
+                    "--peer-id", "linux-host", "--peer-ip", "100.64.0.10",
+                    "--dry-run",
+                ],
+                # Shell metacharacter in peer-id
+                [
+                    "bash", pair_sh,
+                    "--profile", "lan",
+                    "--local-id", "mac-host", "--local-ip", "192.168.1.42",
+                    "--peer-id", "linux;id", "--peer-ip", "192.168.1.50",
+                    "--dry-run",
+                ],
+                # Newline injection in local-name
+                [
+                    "bash", pair_sh,
+                    "--profile", "lan",
+                    "--local-id", "mac-host", "--local-name", "Mac\nHost", "--local-ip", "192.168.1.42",
+                    "--peer-id", "linux-host", "--peer-ip", "192.168.1.50",
+                    "--dry-run",
+                ],
+                # TOML quote injection in peer-name
+                [
+                    "bash", pair_sh,
+                    "--profile", "lan",
+                    "--local-id", "mac-host", "--local-ip", "192.168.1.42",
+                    "--peer-id", "linux-host", "--peer-name", 'Linux"Host', "--peer-ip", "192.168.1.50",
+                    "--dry-run",
+                ],
+                # SSH option injection in --ssh-target
+                [
+                    "bash", pair_sh,
+                    "--profile", "lan",
+                    "--local-id", "mac-host", "--local-ip", "192.168.1.42",
+                    "--peer-id", "linux-host", "--peer-ip", "192.168.1.50",
+                    "--ssh-target", "-oProxyCommand=id@192.168.1.50",
+                    "--dry-run",
+                ],
+                # --configure-remote without --ssh-target
+                [
+                    "bash", pair_sh,
+                    "--profile", "lan",
+                    "--local-id", "mac-host", "--local-ip", "192.168.1.42",
+                    "--peer-id", "linux-host", "--peer-ip", "192.168.1.50",
+                    "--configure-remote",
+                    "--dry-run",
+                ],
+                # Shell metacharacter in --config
+                [
+                    "bash", pair_sh,
+                    "--profile", "lan",
+                    "--local-id", "mac-host", "--local-ip", "192.168.1.42",
+                    "--peer-id", "linux-host", "--peer-ip", "192.168.1.50",
+                    "--config", "/tmp/pool.toml;id",
+                    "--dry-run",
+                ],
+                # Invalid --expose-sinks
+                [
+                    "bash", pair_sh,
+                    "--profile", "lan",
+                    "--local-id", "mac-host", "--local-ip", "192.168.1.42",
+                    "--peer-id", "linux-host", "--peer-ip", "192.168.1.50",
+                    "--expose-sinks", 'bad"sink',
+                    "--dry-run",
+                ],
+            ]
+            for cmd in bad_cmds:
+                r = run_cmd(cmd)
+                if r.returncode == 0:
+                    raise AssertionError(f"malicious/invalid pair-peers.sh args unexpectedly succeeded: {cmd}")
+
+            return f"{len(good_dry_runs)} dry-runs + 1 live 0600 pairing passed, {len(bad_cmds)} invalid/injection cases rejected"
+
+        run_case(
+            "6. CLI & Hardening",
+            "scripts/pair-peers.sh dry-run, 0600 pairing & validation",
+            test_pair_peers_dry_run_pairing_and_validation,
+        )
+
     # ------------------------------------------------------------------
     # Summary Table
     # ------------------------------------------------------------------

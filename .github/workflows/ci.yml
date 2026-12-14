@@ -66,7 +66,10 @@ jobs:
         run: cargo build --bin audiobridge
 
       - name: Check shell script syntax
-        run: bash -n linux/*.sh macos/build-app.sh tests/run_all.sh
+        run: |
+          for script in linux/*.sh macos/build-app.sh macos/install-app.sh scripts/pair-peers.sh tests/run_all.sh; do
+            bash -n "$script"
+          done
 
       - name: Run cross-language UDP security and protocol interop suite
         run: python3 tests/interop_test.py
@@ -84,7 +87,10 @@ jobs:
         run: cargo build --bin audiobridge
 
       - name: Check shell script syntax
-        run: bash -n linux/*.sh tests/run_all.sh
+        run: |
+          for script in linux/*.sh macos/build-app.sh macos/install-app.sh scripts/pair-peers.sh tests/run_all.sh; do
+            bash -n "$script"
+          done
 
       - name: Smoke-test Linux installer dry-run and input validation
         run: |

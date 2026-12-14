@@ -29,7 +29,7 @@ step() {
 cd "$REPO_ROOT"
 
 step "1/4 Shell syntax verification"
-bash -n linux/install-receiver.sh linux/install-sender.sh macos/build-app.sh tests/run_all.sh
+bash -n linux/install-receiver.sh linux/install-sender.sh macos/build-app.sh macos/install-app.sh scripts/pair-peers.sh tests/run_all.sh
 echo "Shell syntax checks passed."
 
 step "2/4 Rust 5-crate workspace format, clippy, tests, and CLI build"
