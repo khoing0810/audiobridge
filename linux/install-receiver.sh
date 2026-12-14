@@ -13,6 +13,8 @@ PEER_IP=""
 PORT=""
 LOOPBACK_PORT="16980"
 SINK=""
+EXPOSE_SINKS_RAW=""
+CONTENTION_POLICY="mix"
 STREAM_NAME="AudioBridge"
 KEY_FILE=""
 AUDIOBRIDGE_BIN=""
@@ -26,24 +28,27 @@ Install user-space AudioBridge receiver configuration for Linux (PipeWire + syst
 Requires ZERO sudo. All configs and keys are written with mode 0600 (umask 077).
 
 Options:
-  --profile <profile>       Transport profile: lan | tailscale-e2e | tailscale-vban (required)
-  --bind-ip <ipv4>          Local IPv4 address to bind (required; must be 100.64.0.0/10 for Tailscale)
-  --peer-ip <ipv4>          Allowed sender IPv4 address (required for Tailscale profiles)
-  --port <port>             UDP listen port (default: 6981 for AB01 AEAD, 6980 for tailscale-vban)
-  --loopback-port <port>    Local 127.0.0.1 PipeWire handoff port for AB01 modes (default: 16980)
-  --sink <name>             Target PipeWire sink name (default: auto-detect via pactl get-default-sink)
-  --stream-name <name>      Stream name [A-Za-z0-9_-]{1,16} (default: AudioBridge)
-  --key-file <path>         Path to 0600 PSK file for lan/tailscale-e2e (default: ~/.config/audiobridge/peer.key)
-  --audiobridge-bin <path>  Path to audiobridge binary (default: auto-detect or ~/.local/bin/audiobridge)
-  --dry-run                 Validate inputs and print planned files without writing anything
-  -h, --help                Show this help message and exit
+  --profile <profile>           Transport profile: lan | tailscale-e2e | tailscale-vban (required)
+  --bind-ip <ipv4>              Local IPv4 address to bind (required; must be 100.64.0.0/10 for Tailscale)
+  --peer-ip <ipv4>              Allowed sender IPv4 address (required for Tailscale profiles)
+  --port <port>                 UDP listen port (default: 6981 for AB01 AEAD, 6980 for tailscale-vban)
+  --loopback-port <port>        Local 127.0.0.1 PipeWire handoff port for AB01 modes (default: 16980)
+  --sink <name>                 Target PipeWire sink name (default: auto-detect via pactl get-default-sink)
+  --expose-sinks <list>         Comma-separated sink allowlist for LIST_SINKS ('*', 'none', or sink names; default: --sink)
+  --contention-policy <policy>  Multi-sender policy: mix | reject-busy | last-sender-wins (default: mix)
+  --stream-name <name>          Stream name [A-Za-z0-9_-]{1,16} (default: AudioBridge)
+  --key-file <path>             Path to 0600 PSK file for lan/tailscale-e2e (default: ~/.config/audiobridge/peer.key)
+  --audiobridge-bin <path>      Path to audiobridge binary (default: auto-detect or ~/.local/bin/audiobridge)
+  --dry-run                     Validate inputs and print planned files without writing anything
+  -h, --help                    Show this help message and exit
 
 Examples:
   # Direct LAN (mandatory AB01 AEAD encryption):
   ./install-receiver.sh --profile lan --bind-ip 192.168.1.50 --peer-ip 192.168.1.42
 
-  # Tailscale E2E (WireGuard + AB01 AEAD):
-  ./install-receiver.sh --profile tailscale-e2e --bind-ip 100.64.0.10 --peer-ip 100.64.0.20
+  # Tailscale E2E (WireGuard + AB01 AEAD, exposing multiple sinks):
+  ./install-receiver.sh --profile tailscale-e2e --bind-ip 100.64.0.10 --peer-ip 100.64.0.20 \
+    --expose-sinks "alsa_output.usb,alsa_output.hdmi" --contention-policy mix
 
   # Tailscale Native VBAN Fast-Path (zero daemon, direct into PipeWire):
   ./install-receiver.sh --profile tailscale-vban --bind-ip 100.64.0.10 --peer-ip 100.64.0.20
@@ -111,6 +116,50 @@ validate_sink() {
     fi
 }
 
+validate_expose_sinks() {
+    local raw="$1"
+    EXPOSE_SINKS_TOML="[]"
+    if [[ -z "$raw" || "$raw" == "none" ]]; then
+        return 0
+    fi
+    if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
+        die "Invalid --expose-sinks: newlines are forbidden"
+    fi
+    if [[ "$raw" == *, || "$raw" == ,* || "$raw" == *,,* ]]; then
+        die "Invalid --expose-sinks '${raw}': empty sink entry"
+    fi
+    local -a items=()
+    local item
+    IFS=',' read -r -a items <<< "$raw"
+    local formatted=""
+    for item in "${items[@]}"; do
+        if [[ "$item" != "*" ]]; then
+            if [[ -z "$item" || ${#item} -gt 256 ]]; then
+                die "Invalid --expose-sinks entry length (must be 1..256 chars)"
+            fi
+            if [[ ! "$item" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+                die "Invalid --expose-sinks entry '${item}': must be '*' or match ^[A-Za-z0-9._:-]+$"
+            fi
+            if [[ "$item" == *".."* ]]; then
+                die "Invalid --expose-sinks entry '${item}': path traversal '..' is forbidden"
+            fi
+        fi
+        if [[ -n "$formatted" ]]; then
+            formatted+=", "
+        fi
+        formatted+="\"${item}\""
+    done
+    EXPOSE_SINKS_TOML="[${formatted}]"
+}
+
+validate_contention_policy() {
+    local policy="$1"
+    case "$policy" in
+        mix|reject-busy|last-sender-wins) ;;
+        *) die "Invalid --contention-policy '${policy}': expected mix, reject-busy, or last-sender-wins" ;;
+    esac
+}
+
 validate_stream_name() {
     local n="$1"
     if [[ ! "$n" =~ ^[A-Za-z0-9_-]{1,16}$ ]]; then
@@ -159,10 +208,23 @@ EOF
 key_file = "${KEY_FILE}"
 stream_name = "${STREAM_NAME}"
 sink = "${SINK}"
+expose_sinks = ${EXPOSE_SINKS_TOML}
 loopback_port = ${LOOPBACK_PORT}
 sample_rate = 48000
 channels = 2
 max_clock_skew_sec = 30
+
+[advanced]
+frame_count = 256
+target_latency_ms = 25
+ring_capacity_frames = 4096
+drift_compensation = "auto"
+max_drift_ppm = 500
+max_clock_skew_sec = 30
+hkdf_rate_limit_per_sec = 8
+sink_switch_rate_limit_per_sec = 2
+contention_policy = "${CONTENTION_POLICY}"
+max_concurrent_senders = 4
 EOF
 }
 
@@ -196,6 +258,20 @@ while [[ $# -gt 0 ]]; do
         --sink)
             [[ $# -ge 2 ]] || die "--sink requires a value"
             SINK="$2"
+            shift 2
+            ;;
+        --expose-sinks)
+            [[ $# -ge 2 ]] || die "--expose-sinks requires a value"
+            if [[ -n "$EXPOSE_SINKS_RAW" && "$EXPOSE_SINKS_RAW" != "none" ]]; then
+                EXPOSE_SINKS_RAW="${EXPOSE_SINKS_RAW},$2"
+            else
+                EXPOSE_SINKS_RAW="$2"
+            fi
+            shift 2
+            ;;
+        --contention-policy)
+            [[ $# -ge 2 ]] || die "--contention-policy requires a value"
+            CONTENTION_POLICY="$2"
             shift 2
             ;;
         --stream-name)
@@ -275,6 +351,11 @@ if [[ -z "$SINK" ]]; then
     fi
 fi
 validate_sink "$SINK"
+if [[ -z "$EXPOSE_SINKS_RAW" ]]; then
+    EXPOSE_SINKS_RAW="$SINK"
+fi
+validate_expose_sinks "$EXPOSE_SINKS_RAW"
+validate_contention_policy "$CONTENTION_POLICY"
 
 # Key file & binary path
 CONFIG_DIR="${HOME}/.config/audiobridge"
@@ -303,6 +384,8 @@ if (( DRY_RUN == 1 )); then
     printf '  Bind IP:       %s:%s\n' "$BIND_IP" "$PORT"
     printf '  Peer IP:       %s\n' "${PEER_IP:-<any authenticated peer>}"
     printf '  Target Sink:   %s\n' "$SINK"
+    printf '  Expose Sinks:  %s\n' "$EXPOSE_SINKS_TOML"
+    printf '  Contention:    %s\n' "$CONTENTION_POLICY"
     printf '  Stream Name:   %s\n' "$STREAM_NAME"
     if [[ "$PROFILE" == "tailscale-vban" ]]; then
         printf '  Mode:          Native PipeWire VBAN (zero receiver daemon)\n'

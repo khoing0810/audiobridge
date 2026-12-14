@@ -1,0 +1,16 @@
+[package]
+name = "audiobridge-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+audiobridge-core.workspace = true
+audiobridge-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+sha2.workspace = true

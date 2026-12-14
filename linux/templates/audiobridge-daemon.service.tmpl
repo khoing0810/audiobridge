@@ -1,0 +1,32 @@
+[Unit]
+Description=AudioBridge Multi-Device Pool Daemon (AB01)
+Documentation=https://github.com/khoing0810/audiobridge
+After=pipewire.service pipewire-pulse.service network-online.target
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=__AUDIOBRIDGE_BIN__ daemon --config %h/.config/audiobridge/pool.toml
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+# Hardening (zero sudo, user-space sandboxing)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=%h/.config/audiobridge
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=no
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

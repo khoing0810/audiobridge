@@ -5,7 +5,8 @@
 
 use audiobridge_core::config::{BridgeConfig, BridgeRole, ConfigError};
 use audiobridge_core::crypto::{
-    build_nonce, derive_session_key, Ab01Receiver, Ab01Sender, CryptoError, Psk, ReceiverConfig,
+    build_nonce, derive_session_key, derive_session_key_with_domain, Ab01Receiver, Ab01Sender,
+    CryptoError, Psk, ReceiverConfig,
 };
 use audiobridge_core::dsp::{f32_to_s16le_interleaved, sanitize_f32_sample, sanitize_f32_slice};
 use audiobridge_core::pipewire::{
@@ -13,8 +14,9 @@ use audiobridge_core::pipewire::{
     VbanRecvConfig, VirtualSinkConfig,
 };
 use audiobridge_core::protocol::{
-    Ab01Header, PacketType, ProtocolError, SampleFormat, FLAG_MUTED, HEADER_BYTES,
-    MAX_PACKET_BYTES, MIN_PACKET_BYTES,
+    decode_sink_list, encode_sink_list, Ab01Header, PacketType, ProtocolError, SampleFormat,
+    SinkDescriptor, DEFAULT_SINK_SLOT, FLAG_MUTED, HEADER_BYTES, MAX_PACKET_BYTES,
+    MIN_PACKET_BYTES,
 };
 use audiobridge_core::transport::{
     validate_transport_policy, TransportError, TransportProfile, WireFormat,
@@ -96,6 +98,7 @@ fn test_tampered_ciphertext_rejected() {
             48_000,
             16,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS,
             &payload,
             &mut pkt,
@@ -128,6 +131,7 @@ fn test_tampered_aad_rejected() {
             48_000,
             16,
             0,
+            2,
             BASE_TS,
             &payload,
             &mut pkt,
@@ -135,13 +139,120 @@ fn test_tampered_aad_rejected() {
         .unwrap();
 
     // Flip timestamp LSB in AAD header (still valid and within ±30s skew).
-    pkt[40] ^= 0x01;
+    let mut bad_ts = pkt.clone();
+    bad_ts[40] ^= 0x01;
+    let mut out = Vec::new();
+    let err = receiver
+        .open_packet(&bad_ts, None, BASE_TS, 1_000, &mut out)
+        .unwrap_err();
+    assert!(matches!(err, CryptoError::AuthenticationFailed));
+    assert!(out.is_empty());
+
+    // Tamper sink_slot byte (offset 15) in AAD header!
+    let mut bad_slot = pkt;
+    bad_slot[15] = 3;
+    let err = receiver
+        .open_packet(&bad_slot, None, BASE_TS, 1_001, &mut out)
+        .unwrap_err();
+    assert!(matches!(err, CryptoError::AuthenticationFailed));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn test_unauthenticated_control_probes_dropped_silently() {
+    let psk = Psk::generate();
+    let wrong_psk = Psk::generate();
+    let mut attacker = Ab01Sender::new(&wrong_psk);
+    let mut receiver = Ab01Receiver::new(psk, ReceiverConfig::default());
+
+    let mut req = Vec::new();
+    attacker.seal_list_sinks_req(BASE_TS, &mut req).unwrap();
+    let mut out = Vec::new();
+    let err = receiver
+        .open_packet(&req, None, BASE_TS, 1_000, &mut out)
+        .unwrap_err();
+    assert!(matches!(err, CryptoError::AuthenticationFailed));
+    assert!(out.is_empty());
+    assert_eq!(receiver.active_session_count(), 0);
+
+    attacker.seal_ping_req(BASE_TS, &mut req).unwrap();
+    let err = receiver
+        .open_packet(&req, None, BASE_TS, 1_001, &mut out)
+        .unwrap_err();
+    assert!(matches!(err, CryptoError::AuthenticationFailed));
+    assert!(out.is_empty());
+    assert_eq!(receiver.active_session_count(), 0);
+}
+
+#[test]
+fn test_shared_pool_domain_mismatch_rejected() {
+    let psk = Psk::generate();
+    let mut sender = Ab01Sender::new_with_domain(&psk, Some("pool-alpha")).unwrap();
+    let mut receiver = Ab01Receiver::try_new(
+        psk,
+        ReceiverConfig {
+            pool_domain: Some("pool-beta".to_string()),
+            ..ReceiverConfig::default()
+        },
+    )
+    .unwrap();
+
+    let payload = sample_s16_payload(4, 2);
+    let mut pkt = Vec::new();
+    sender
+        .seal_audio_packet(
+            SampleFormat::S16Le,
+            2,
+            48_000,
+            4,
+            0,
+            1,
+            BASE_TS,
+            &payload,
+            &mut pkt,
+        )
+        .unwrap();
+
     let mut out = Vec::new();
     let err = receiver
         .open_packet(&pkt, None, BASE_TS, 1_000, &mut out)
         .unwrap_err();
     assert!(matches!(err, CryptoError::AuthenticationFailed));
-    assert!(out.is_empty());
+    assert_eq!(receiver.active_session_count(), 0);
+}
+
+#[test]
+fn test_control_payload_untouched_by_audio_sanitization() {
+    let psk = Psk::generate();
+    let mut sender = Ab01Sender::new(&psk);
+    let mut receiver = Ab01Receiver::new(psk, ReceiverConfig::default());
+
+    let sinks = vec![SinkDescriptor {
+        slot: 1,
+        name: "Studio Monitors".to_string(),
+        rate: 48_000,
+        default: true,
+    }];
+    let json_bytes = encode_sink_list(&sinks).unwrap();
+    let mut pkt = Vec::new();
+    // Even if FLAG_MUTED is set on a control packet, control JSON must NOT be zeroed!
+    sender
+        .seal_control_packet(
+            PacketType::SinkListResp,
+            FLAG_MUTED,
+            0,
+            BASE_TS,
+            &json_bytes,
+            &mut pkt,
+        )
+        .unwrap();
+
+    let mut opened = Vec::new();
+    let hdr = receiver
+        .open_packet(&pkt, None, BASE_TS, 1_000, &mut opened)
+        .unwrap();
+    assert_eq!(hdr.packet_type, PacketType::SinkListResp);
+    assert_eq!(decode_sink_list(&opened).unwrap(), sinks);
 }
 
 #[test]
@@ -160,6 +271,7 @@ fn test_replay_duplicate_rejected() {
             48_000,
             8,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS,
             &payload,
             &mut pkt,
@@ -194,6 +306,7 @@ fn test_replay_outside_window_rejected() {
             48_000,
             4,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS,
             &payload,
             &mut first_pkt,
@@ -212,6 +325,7 @@ fn test_replay_outside_window_rejected() {
                 48_000,
                 4,
                 0,
+                DEFAULT_SINK_SLOT,
                 BASE_TS,
                 &payload,
                 &mut pkt,
@@ -247,6 +361,7 @@ fn test_out_of_order_within_window_accepted_once() {
                 48_000,
                 4,
                 0,
+                DEFAULT_SINK_SLOT,
                 BASE_TS,
                 &payload,
                 &mut p,
@@ -288,6 +403,7 @@ fn test_stale_timestamp_rejected() {
             48_000,
             4,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS - 31,
             &payload,
             &mut pkt,
@@ -317,6 +433,7 @@ fn test_future_timestamp_rejected() {
             48_000,
             4,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS + 31,
             &payload,
             &mut pkt,
@@ -347,6 +464,7 @@ fn test_forged_high_sequence_does_not_poison_window() {
             48_000,
             4,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS,
             &payload,
             &mut pkt1,
@@ -375,6 +493,7 @@ fn test_forged_high_sequence_does_not_poison_window() {
             48_000,
             4,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS,
             &payload,
             &mut pkt2,
@@ -411,6 +530,7 @@ fn test_unknown_session_flood_rate_limited_and_preserves_active_session() {
             48_000,
             4,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS,
             &payload,
             &mut legit_pkt,
@@ -438,6 +558,7 @@ fn test_unknown_session_flood_rate_limited_and_preserves_active_session() {
                 48_000,
                 4,
                 0,
+                DEFAULT_SINK_SLOT,
                 BASE_TS,
                 &payload,
                 &mut fake_pkt,
@@ -466,6 +587,7 @@ fn test_unknown_session_flood_rate_limited_and_preserves_active_session() {
             48_000,
             4,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS,
             &payload,
             &mut legit_pkt,
@@ -491,7 +613,15 @@ fn test_sequence_exhaustion_fails_closed() {
     let mut sender = Ab01Sender::with_session_id_and_sequence(&psk, [0x55; 16], u64::MAX).unwrap();
     let mut out = Vec::new();
     let err = sender
-        .seal_keepalive(SampleFormat::S16Le, 2, 48_000, 0, BASE_TS, &mut out)
+        .seal_keepalive(
+            SampleFormat::S16Le,
+            2,
+            48_000,
+            0,
+            DEFAULT_SINK_SLOT,
+            BASE_TS,
+            &mut out,
+        )
         .unwrap_err();
     assert!(matches!(err, CryptoError::SequenceExhausted));
 }
@@ -525,6 +655,7 @@ fn test_mismatched_payload_length_rejected() {
             48_000,
             8,
             0,
+            DEFAULT_SINK_SLOT,
             BASE_TS,
             &payload,
             &mut pkt,
@@ -547,12 +678,13 @@ fn test_reserved_flags_rejected() {
         channels: 2,
         sample_rate: 48_000,
         frame_count: 8,
-        flags: 0x0002,
+        flags: 0x02,
+        sink_slot: DEFAULT_SINK_SLOT,
         session_id: [0x01; 16],
         sequence: 1,
         timestamp_sec: BASE_TS,
     };
-    assert_eq!(hdr.validate(), Err(ProtocolError::ReservedFlagsSet(0x0002)));
+    assert_eq!(hdr.validate(), Err(ProtocolError::ReservedFlagsSet(0x02)));
 }
 
 #[test]
@@ -595,6 +727,7 @@ fn test_muted_flag_zeroes_output() {
             48_000,
             4,
             FLAG_MUTED,
+            DEFAULT_SINK_SLOT,
             BASE_TS,
             &non_zero_payload,
             &mut pkt,
@@ -797,6 +930,14 @@ fn test_golden_vectors_match_spec() {
         km["session_key_hex"].as_str().unwrap()
     );
 
+    let pool_domain = km["pool_domain"].as_str().unwrap();
+    let pool_derived =
+        derive_session_key_with_domain(&psk, &session_id, Some(pool_domain)).unwrap();
+    assert_eq!(
+        hex::encode(pool_derived.as_bytes()),
+        km["pool_session_key_hex"].as_str().unwrap()
+    );
+
     // Verify every AB01 golden vector bit-for-bit on both seal and open.
     for vec in v["ab01_vectors"].as_array().unwrap() {
         let packet_type = PacketType::from_u8(vec["packet_type"].as_u64().unwrap() as u8).unwrap();
@@ -805,7 +946,8 @@ fn test_golden_vectors_match_spec() {
         let channels = vec["channels"].as_u64().unwrap() as u8;
         let sample_rate = vec["sample_rate"].as_u64().unwrap() as u32;
         let frame_count = vec["frame_count"].as_u64().unwrap() as u16;
-        let flags = vec["flags"].as_u64().unwrap() as u16;
+        let flags = vec["flags"].as_u64().unwrap() as u8;
+        let sink_slot = vec["sink_slot"].as_u64().unwrap() as u8;
         let sequence = vec["sequence"].as_u64().unwrap();
         let timestamp_sec = vec["timestamp_sec"].as_u64().unwrap();
         let plaintext = hex::decode(vec["plaintext_pcm_hex"].as_str().unwrap()).unwrap();
@@ -829,6 +971,7 @@ fn test_golden_vectors_match_spec() {
                 sample_rate,
                 frame_count,
                 flags,
+                sink_slot,
                 timestamp_sec,
                 &plaintext,
                 &mut wire,
@@ -854,7 +997,15 @@ fn test_golden_vectors_match_spec() {
             )
             .unwrap();
         assert_eq!(hdr.sequence, sequence);
+        assert_eq!(hdr.sink_slot, sink_slot);
         assert_eq!(opened, expected_opened);
+
+        if packet_type == PacketType::SinkListResp {
+            let sinks = decode_sink_list(&opened).unwrap();
+            assert_eq!(sinks.len(), 2);
+            assert_eq!(sinks[0].slot, 1);
+            assert!(sinks[0].default);
+        }
     }
 
     // Verify VBAN golden vectors bit-for-bit.
@@ -894,7 +1045,11 @@ fn test_golden_vectors_match_spec() {
             .unwrap_err();
 
         match expected_failure {
-            "authentication_failed" => assert!(matches!(err, CryptoError::AuthenticationFailed)),
+            "authentication_failed" => assert!(
+                matches!(err, CryptoError::AuthenticationFailed),
+                "vector {} failed with {err:?}",
+                vec["name"]
+            ),
             "invalid_magic" => assert!(matches!(
                 err,
                 CryptoError::Protocol(ProtocolError::InvalidMagic(_))

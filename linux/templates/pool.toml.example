@@ -1,0 +1,99 @@
+# AudioBridge v0.2 Multi-Device / Multi-Sink Pool Configuration
+# Copy to ~/.config/audiobridge/pool.toml and set strict permissions: chmod 600 ~/.config/audiobridge/pool.toml
+
+[node]
+# Human-readable name advertised in local status and peer listings (1..=64 chars).
+name = "Fedora Studio"
+
+# Local IPv4 interface to bind for incoming AB01 audio/control packets.
+# - For tailscale-e2e / tailscale-vban: must be in 100.64.0.0/10 (0.0.0.0 is refused).
+# - For lan: bind to your specific LAN IPv4 address (e.g. "192.168.1.50").
+listen_ip = "100.64.0.10"
+listen_port = 6981
+
+# Default transport profile for newly discovered/added peers: "lan" | "tailscale-e2e" | "tailscale-vban"
+default_profile = "tailscale-e2e"
+
+# Explicit allowlist of local output sinks exposed to authenticated peers via LIST_SINKS.
+# - [] (empty) disables the receive socket (sender-only node).
+# - ["*"] exposes all local output sinks.
+# - Named entries match PipeWire node names or human-readable sink descriptions.
+expose_sinks = [
+    "alsa_output.usb-Focusrite_Scarlett_2i2-00.analog-stereo",
+    "Desk Speakers",
+]
+
+[advanced]
+# Audio frames per UDP datagram (allowed: 128, 256, 288).
+# 256 frames @ 48 kHz stereo S16LE = 5.33 ms/pkt, 1088 B AB01 <= 1232 B Tailscale MTU.
+frame_count = 256
+
+# Target jitter-buffer latency in milliseconds (allowed: 10..=100).
+target_latency_ms = 25
+
+# Lock-free SPSC ring buffer capacity in frames (power of two in 1024..=32768).
+ring_capacity_frames = 4096
+
+# Adaptive PI clock-drift resampler mode: "auto" | "off".
+drift_compensation = "auto"
+
+# Maximum clock-drift correction rate in parts per million (allowed: 50..=1000).
+max_drift_ppm = 500
+
+# Maximum allowed UTC timestamp skew in AB01 headers in seconds (allowed: 5..=120).
+max_clock_skew_sec = 30
+
+# Pre-auth token-bucket rate limit for uncached session_id HKDF derivations/sec (allowed: 1..=64).
+hkdf_rate_limit_per_sec = 8
+
+# Maximum authenticated sink-slot retargets per second (allowed: 1..=10).
+sink_switch_rate_limit_per_sec = 2
+
+# Behavior when multiple authenticated peers stream to the same sink:
+# - "mix"              : soft-mix concurrent streams up to max_concurrent_senders (default)
+# - "reject-busy"      : keep active sender and drop competing streams until idle
+# - "last-sender-wins" : hand off output to the newest authenticated sender
+contention_policy = "mix"
+
+# Maximum concurrent senders mixed into a single sink (allowed: 1..=8).
+max_concurrent_senders = 4
+
+# ---------------------------------------------------------------------------
+# Peers (add one [[peers]] block per remote macOS or Linux host)
+# ---------------------------------------------------------------------------
+
+# Example 1: Direct LAN peer (mandatory AB01 ChaCha20-Poly1305 AEAD; plaintext refused)
+[[peers]]
+id = "macbook-lan"
+name = "MacBook Pro (LAN)"
+profile = "lan"
+host = "192.168.1.42"
+port = 6981
+key_file = "/home/user/.config/audiobridge/keys/macbook-lan.key"
+key_mode = "pairwise"
+stream_name = "AudioBridge"
+
+# Example 2: Tailscale E2E peer (WireGuard + AB01 AEAD; full bidirectional LIST_SINKS & switching)
+# Tip: To use an optional shared pool key instead of pairwise keys, set:
+#   key_mode = "shared-pool"
+#   pool_domain = "home-studio"
+[[peers]]
+id = "macbook-ts"
+name = "MacBook Pro (Tailscale)"
+profile = "tailscale-e2e"
+host = "100.64.0.20"
+port = 6981
+key_file = "/home/user/.config/audiobridge/keys/macbook-ts.key"
+key_mode = "pairwise"
+stream_name = "AudioBridge"
+
+# Example 3: Tailscale Native VBAN fast-path peer (zero receiver daemon on remote Linux PipeWire)
+# Transport encryption is deferred to Tailscale WireGuard with strict 100.64.0.0/10 IP pinning.
+[[peers]]
+id = "livingroom-vban"
+name = "Living Room Linux (VBAN Fast-Path)"
+profile = "tailscale-vban"
+host = "100.64.0.30"
+port = 6980
+stream_name = "AudioBridge"
+static_sink_slot = 1

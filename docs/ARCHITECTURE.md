@@ -1,135 +1,169 @@
-# AudioBridge Architecture
+# AudioBridge v0.2 Architecture
 
-AudioBridge is a zero-`sudo`, low-latency (~25 ms), bidirectional system-audio streaming bridge between **macOS (14.2+)** and **Linux (PipeWire 1.0+)**. It uses native OS audio APIs on both sides and enforces authenticated encryption (`AB01`: ChaCha20-Poly1305 + HKDF-SHA256 + anti-replay) whenever audio crosses a LAN or untrusted network.
+AudioBridge is a zero-`sudo`, low-latency (~25 ms), bidirectional, multi-device system-audio streaming bridge for **macOS (14.2+)** and **Linux (PipeWire 1.0+)**.
+
+v0.2 consolidates all wire protocol, cryptography, lock-free real-time DSP, and multi-sink pool control into a **single Rust engine** shared across a **100% pure-Rust Linux CLI + system tray** (zero C `-devel` dependencies) and a **thin native Swift macOS menu-bar shell** linked via a minimal C-ABI static library (`audiobridge-ffi`) with zero duplicated crypto.
 
 See also:
-- [`docs/PROTOCOL.md`](PROTOCOL.md) — Wire formats (`AB01` & `VBAN`), key schedule, and fail-closed receiver verification order.
-- [`docs/SECURITY.md`](SECURITY.md) — Threat model, mitigations, and operational security checklist.
+- [`docs/PROTOCOL.md`](PROTOCOL.md) — `AB01` & `VBAN` wire formats, authenticated control packets (`LIST_SINKS`, `PING`/`PONG`), key schedule, and fail-closed verification order.
+- [`docs/SECURITY.md`](SECURITY.md) — Threat matrix, pool isolation, contention controls, and operational hardening.
 
 ---
 
 ## 1. Platform Matrix
 
-| Platform | Send (Capture System Audio) | Receive (Play Remote Audio) | Notes |
+| Direction / Platform | Send (Capture System Audio) | Receive (Play Remote Audio) | Notes |
 |---|---|---|---|
-| **macOS 14.2+** (Apple Silicon & Intel) | Yes — CoreAudio Process Tap (`AudioHardwareCreateProcessTap`) | Yes — CoreAudio / `AVAudioEngine` / `cpal` | Native Swift menu bar app (`AudioBridge.app`) + Rust CLI (`audiobridge`). Zero `sudo`, zero virtual audio driver. |
-| **Linux** (PipeWire 1.0+, systemd user) | Yes — PipeWire virtual sink (`audiobridge-remote-sink.monitor`) | Yes — `audiobridge recv` → PipeWire loopback (`127.0.0.1`), or native `libpipewire-module-vban-recv` on Tailscale | Zero `sudo`. Hardened user-space `systemd` units + `~/.config/pipewire/pipewire.conf.d/` drop-ins. |
+| **macOS 14.2+ ↔ Linux** | CoreAudio Process Tap ↔ PipeWire virtual sink (`audiobridge-remote-sink.monitor`) | CoreAudio / `cpal` ↔ PipeWire (`pw-cat` / `127.0.0.1` loopback / native VBAN) | Full bidirectional streaming & dynamic multi-sink pool switching. Zero `sudo`, zero HAL driver. |
+| **Linux ↔ Linux** | PipeWire virtual sink (`audiobridge-remote-sink.monitor`) | PipeWire (`audiobridge daemon` / `audiobridge recv` / `tailscale-vban`) | 100% pure-Rust CLI (`audiobridge`) + KDE/GNOME tray (`audiobridge-tray`), zero C `-devel` deps. |
+| **macOS ↔ macOS** | CoreAudio Process Tap (`AudioHardwareCreateProcessTap`) | CoreAudio output (`AudioBridge.app` / `audiobridge`) | Thin Swift menu-bar shell + `audiobridge-ffi` C-ABI staticlib. |
 | **Windows** | **Not supported yet** | **Not supported yet** | Planned future WASAPI loopback + playback backend. |
 
 ---
 
-## 2. Transport Modes & Data-Flow Diagrams
-
-### Mode 1: Direct LAN Unicast (`lan` — Mandatory `AB01` AEAD)
-
-Plaintext audio is **refused** on `lan`. Every packet is encrypted and authenticated with `AB01` (`ChaCha20-Poly1305`, per-session `HKDF-SHA256` subkey, 64-packet anti-replay window, ±30 s timestamp freshness).
+## 2. Unified 5-Crate Architecture
 
 ```text
-Direction A: macOS -> Linux (Direct LAN, AB01 AEAD)
-===================================================
-
-  macOS (192.168.1.42)                                 Linux (192.168.1.50)
-  +--------------------------------------+             +-----------------------------------------------+
-  | System Audio                         |             | systemd --user: audiobridge-recv.service      |
-  |   -> CoreAudio Process Tap (48kHz)   |             |   -> UDP :6981 (bound to 192.168.1.50)        |
-  |   -> AudioBridgeKit (Swift CryptoKit)|   UDP:6981  |   -> audiobridge-core (Rust, forbid(unsafe))  |
-  |      AB01: ChaCha20-Poly1305 (1088B) +------------>|      Verify AAD, timestamp, replay, MAC       |
-  +--------------------------------------+   AB01 AEAD |      Sanitize PCM (NaN/Inf/clamp)             |
-                                                       +-----------------------+-----------------------+
-                                                                               | 127.0.0.1:16980 (local VBAN)
-                                                                               v
-                                                       +-----------------------------------------------+
-                                                       | PipeWire (libpipewire-module-vban-recv)       |
-                                                       |   source.ip = 127.0.0.1, latency = 25 ms      |
-                                                       |   -> Target Speaker Sink (USB/HDMI/Analog)    |
-                                                       +-----------------------------------------------+
-
-
-Direction B: Linux -> macOS (Direct LAN, AB01 AEAD)
-===================================================
-
-  Linux (192.168.1.50)                                 macOS (192.168.1.42)
-  +--------------------------------------+             +-----------------------------------------------+
-  | KDE/GNOME Sound Settings             |             | AudioBridge.app / audiobridge recv            |
-  |   -> "AudioBridge Remote Speakers"   |             |   -> UDP :6981 (bound to 192.168.1.42)        |
-  |      (PipeWire null-sink)            |             |   -> Verify AB01 AAD, timestamp, replay, MAC  |
-  |   -> audiobridge-send.service        |   UDP:6981  |   -> Sanitize PCM + bounded jitter buffer     |
-  |      Capture .monitor -> AB01 (1088B)+------------>|   -> CoreAudio Output (Mac Speakers / AirPods)|
-  +--------------------------------------+   AB01 AEAD +-----------------------------------------------+
+                       +-------------------------------------------------------+
+                       |             crates/audiobridge-core                   |
+                       |              #![forbid(unsafe_code)]                  |
+                       |  - AB01 & VBAN codecs (64..=1232 B MTU-safe)          |
+                       |  - HKDF-SHA256 + zero-alloc AeadInPlace ChaCha20-Poly |
+                       |  - 64-pkt anti-replay, token-bucket HKDF limiter      |
+                       |  - DSP sanitizer (NaN/Inf/clamp) & PoolConfig schema  |
+                       +---------------------------+---------------------------+
+                                                   |
+                                                   v
+                       +-------------------------------------------------------+
+                       |            crates/audiobridge-engine                  |
+                       |  - Lock-free bounded rtrb SPSC rings (0 RT allocs)    |
+                       |  - Adaptive PI clock-drift resampler (auto / off)     |
+                       |  - PoolController & authenticated LIST_SINKS / PING   |
+                       |  - Contention policies (mix/reject-busy/last-wins)    |
+                       |  - Sink-switch rate limiter & PipeWire/cpal audio I/O |
+                       +------------+-----------------------------+------------+
+                                    |                             |
+             100% Pure Rust (Linux) |                             | C-ABI Staticlib (macOS)
+             Zero C -devel deps!    |                             | Zero duplicated crypto!
+        +---------------------------+---+                     +---+---------------------------+
+        |                               |                     |                               |
+        v                               v                     v                               |
++-----------------------+   +-----------------------+   +-----------------------+             |
+| crates/audiobridge-cli|   |crates/audiobridge-tray|   | crates/audiobridge-ffi|             |
+| `audiobridge` binary  |   | `audiobridge-tray`    |   | `libaudiobridge_ffi.a`|             |
+| - pool init/discover/ |   | - Pure-Rust `ksni`    |   | - All `unsafe`        |             |
+|   add/sinks/daemon/   |   |   StatusNotifierItem  |   |   quarantined here    |             |
+|   switch              |   | - KDE Plasma / GNOME  |   | - Null/bounds checks  |             |
+| - send/recv/keygen/   |   |   sink picker tray    |   +-----------+-----------+             |
+|   doctor/systemd-unit |   | - Zero GTK/Qt/C deps  |               |                         |
++-----------------------+   +-----------------------+               v                         |
+                                                        +-----------------------+             |
+                                                        | macos/AudioBridge.app |             |
+                                                        | Thin Swift/AppKit UI  |             |
+                                                        | - CoreAudio ProcessTap|             |
+                                                        | - Built via `swiftc`  |             |
+                                                        | - Zero Swift crypto   |             |
+                                                        +-----------------------+             |
 ```
 
-### Mode 2: Tailscale End-to-End (`tailscale-e2e` — Double-Encrypted WireGuard + `AB01`)
+### Repository Component Map
 
-Provides defense-in-depth across Tailscale (`100.64.0.0/10`): application-layer `AB01` AEAD inside Tailscale's kernel WireGuard tunnel. Both local bind IP and peer allowlist IP are strictly validated as RFC 6598 CGNAT (`100.64.0.0/10`).
-
-```text
-  macOS / Linux (100.64.0.20)                          Linux / macOS (100.64.0.10)
-  +----------------------------------+                 +------------------------------------------+
-  | AudioBridge Sender               |                 | AudioBridge Receiver                     |
-  |   Capture -> AB01 AEAD (1088 B)  |                 |   UDP :6981 (bound strictly 100.64.0.10) |
-  +----------------+-----------------+                 |   Allowlist: 100.64.0.20 only            |
-                   |                                   |   AB01 Decrypt + Replay Check + DSP      |
-                   v                                   |   -> PipeWire 127.0.0.1 / CoreAudio Out  |
-  +----------------------------------+   WireGuard     +--------------------+---------------------+
-  | Tailscale TUN (1280 B MTU)       +================>| Tailscale TUN      |
-  |   1088 B <= 1232 B (zero frag!)  |   Encrypted UDP |   (100.64.0.10)    |
-  +----------------------------------+                 +--------------------+
-```
-
-### Mode 3: Tailscale Native VBAN Fast-Path (`tailscale-vban` — Zero Receiver Daemon)
-
-For `macOS -> Linux` on a private Tailscale tailnet where WireGuard already provides transport encryption and peer authentication. PipeWire's built-in `libpipewire-module-vban-recv` receives audio directly with zero background receiver daemon.
-
-```text
-  macOS (100.64.0.20)                                  Linux (100.64.0.10)
-  +----------------------------------+                 +------------------------------------------+
-  | AudioBridge.app (Swift)          |                 | PipeWire (libpipewire-module-vban-recv)  |
-  |   CoreAudio Process Tap          |   WireGuard     |   source.ip = "100.64.0.10" (strict!)    |
-  |   -> VBAN 28B hdr + 1024B PCM    +================>|   vban.ip   = "100.64.0.20" (allowlist!) |
-  |      (1052 B <= 1232 B MTU)      |   UDP :6980     |   sess.name = "AudioBridge"              |
-  +----------------------------------+                 |   sess.latency.msec = 25                 |
-                                                       |   -> Target Speaker Sink                 |
-                                                       +------------------------------------------+
-                                                       (Zero extra receiver process on Linux!)
-```
-
----
-
-## 3. Repository Component Map
-
-| Path | Language | Role |
+| Path | Language / Build | Role |
 |---|---|---|
-| `crates/audiobridge-core` | Rust (`#![forbid(unsafe_code)]`) | Canonical `AB01` & `VBAN` codec, HKDF-SHA256 + ChaCha20-Poly1305 AEAD, anti-replay window, token-bucket rate limiter, DSP sanitizer, config & PipeWire/systemd validators. |
-| `crates/audiobridge-cli` | Rust | `audiobridge` CLI (`keygen`, `send`, `recv`, `doctor`) for Linux & macOS. |
-| `macos/` | Swift (`AudioBridgeKit` + App) | Native macOS 14.2+ menu bar app using CoreAudio Process Tap (`AudioHardwareCreateProcessTap`) and Apple `CryptoKit`. |
-| `linux/` | Bash + PipeWire/systemd templates | Zero-`sudo` `install-receiver.sh` & `install-sender.sh` with strict input validation and hardened systemd user units. |
-| `spec/test-vectors.json` | JSON | Byte-exact canonical `AB01` & `VBAN` test vectors verified identically by both Rust and Swift test suites. |
-| `tests/` | Python + Shell | Live cross-language Rust ↔ Swift UDP protocol and security regression tests. |
+| `crates/audiobridge-core` | Pure Rust (`#![forbid(unsafe_code)]`) | Canonical `AB01` & `VBAN` codec, HKDF-SHA256 + `AeadInPlace` ChaCha20-Poly1305, anti-replay bitmap, rate limiter, DSP sanitizer, `PoolConfig` & `[advanced]` validators. |
+| `crates/audiobridge-engine` | Rust (`rtrb`, `cpal`, PipeWire CLI) | Lock-free SPSC audio pipeline, adaptive PI clock-drift resampler, `PoolController`, authenticated `LIST_SINKS` / `PING`, multi-sender mixer & contention policies. |
+| `crates/audiobridge-cli` | Pure Rust | `audiobridge` CLI (`pool`, `sinks`, `daemon`, `switch`, `send`, `recv`, `keygen`, `test-tone`, `doctor`, PipeWire/systemd/launchd generators). |
+| `crates/audiobridge-tray` | Pure Rust (`ksni`) | Zero-C-dep Linux system tray (StatusNotifierItem over D-Bus) for KDE Plasma & GNOME sink/peer switching. |
+| `crates/audiobridge-ffi` | Rust `staticlib` + C header | Thin C-ABI boundary (`libaudiobridge_ffi.a`) exposing `audiobridge-engine` & `audiobridge-core` to macOS Swift with quarantined `unsafe`. |
+| `macos/` | Thin Swift (`swiftc` + `build-app.sh`) | Native macOS 14.2+ menu bar app (`AudioBridge.app`) + CoreAudio Process Tap + `AudioBridgeInterop` test harness linked directly against `libaudiobridge_ffi.a`. |
+| `linux/` | Bash + PipeWire/systemd templates | Zero-`sudo` `install-receiver.sh`, `install-sender.sh`, hardened `audiobridge-daemon.service`, `audiobridge-tray.service`, and `pool.toml.example`. |
+| `spec/test-vectors.json` | JSON | Byte-exact canonical `AB01` & `VBAN` test vectors verified by Rust and FFI/Swift interop tests. |
+| `tests/` | Python + Shell | Cross-language UDP protocol, FFI, security, and installer verification suites (`tests/run_all.sh`, `tests/interop_test.py`). |
 
 ---
 
-## 4. Key Design Decisions & Rationale
+## 3. Multi-Device / Multi-Sink Pool Switching Flow
 
-### Why CoreAudio Process Tap instead of a third-party HAL virtual audio driver?
-- Traditional macOS audio capture tools require installing a privileged `/Library/Audio/Plug-Ins/HAL/*.driver` bundle (requiring `sudo`, `coreaudiod` restarts, and complex uninstalls).
-- Starting with **macOS 14.2**, Apple provides `AudioHardwareCreateProcessTap` in user space. It requires **zero `sudo`**, integrates natively with macOS TCC permissions (`NSAudioCaptureUsageDescription`), displays a system-visible recording indicator, and leaves no kernel or HAL artifacts behind when closed.
+Any node in a pool can act as a sender, a receiver exposing selected local outputs (`expose_sinks`), or both simultaneously (`audiobridge daemon --config ~/.config/audiobridge/pool.toml`).
 
-### Why Rust (`#![forbid(unsafe_code)]`) + Swift `CryptoKit` instead of C/C++ or FFI?
-- Network audio receivers parse untrusted UDP packets on a real-time hot path. Writing `audiobridge-core` in safe Rust with `#![forbid(unsafe_code)]` eliminates buffer overflows, use-after-free, and integer-overflow memory corruption by construction.
-- On macOS, implementing `AB01` directly in Swift with Apple's hardware-accelerated `CryptoKit` (`ChaChaPoly`, `HKDF<SHA256>`) avoids cross-language C-FFI glue, simplifies Xcode/SwiftPM builds, and keeps the menu bar app self-contained.
-- Both implementations are locked to byte-for-byte parity via `spec/test-vectors.json` and live UDP interop tests (`tests/interop_test.py`).
+```text
+  Device A (Sender: macOS / Linux)                       Device B (Receiver: Linux / macOS)
+  ================================                       ==================================
+  1. Control query (authenticated AB01):
+     ListSinksReq (type=4, 0B payload)   --- UDP:6981 --> Verify AEAD + timestamp + replay
+                                                          (Unauthenticated -> dropped silently!)
+                                                          Enumerate ONLY `expose_sinks` allowlist
+     SinkListResp (type=5, JSON <=1168B) <-- UDP:6981 --- [{"slot":1,"name":"Desk Speakers",...},
+                                                           {"slot":2,"name":"HDMI Monitor",...}]
 
-### Why `1088 B` (`AB01`) / `1052 B` (`VBAN`) < `1232 B` MTU?
-- Tailscale's WireGuard TUN interface uses a **1280-byte MTU** (`1280 - 40 IPv6 - 8 UDP = 1232 bytes` max safe UDP payload without fragmentation).
-- At `48,000 Hz`, stereo, `S16LE`, a quantum of **256 frames** (`5.33 ms` of audio) is exactly `1024 bytes` of PCM:
-  - `AB01`: `48 B header + 1024 B PCM + 16 B Poly1305 tag = 1088 B <= 1232 B`
-  - `VBAN`: `28 B header + 1024 B PCM = 1052 B <= 1232 B`
-- Every packet fits cleanly in a single unfragmented datagram on both LAN Ethernet (1500 B MTU) and Tailscale (1280 B MTU), preventing fragmentation-induced jitter and packet loss.
+  2. User picks (peer=Device B, sink_slot=2) via:
+     - `audiobridge switch <peer> --slot 2`
+     - Linux `audiobridge-tray` (KDE/GNOME)
+     - macOS `AudioBridge.app` menu bar
 
-### Why mandatory AEAD on LAN?
-- Shared Wi-Fi networks, guest VLANs, and ARP spoofing allow passive eavesdropping on system audio (voice calls, notifications, screen readers) and active injection of loud or ultrasonic audio into physical speakers.
-- Enforcing `AB01` (`ChaCha20-Poly1305` + `HKDF-SHA256` per-session keys + 64-packet sliding anti-replay window + ±30 s timestamp check) on `lan` makes eavesdropping, spoofing, and replay cryptographically infeasible while adding negligible latency (<0.1 ms per packet).
+  3. Atomic hot-switch (<10 ms, zero capture restart):
+     Lock-free SPSC capture keeps running ->
+     PoolController updates active (peer_addr, sink_slot) ->
+     Next AB01 audio datagram carries `sink_slot = 2` in authenticated 48B AAD:
+     Audio PCM (type=1, sink_slot=2)     --- UDP:6981 --> Verify AEAD -> rate-limit switch (<=2/s)
+                                                          -> apply contention_policy (mix default)
+                                                          -> route to slot 2 (HDMI Monitor)
+```
 
-### Why a PipeWire virtual sink (`audiobridge-remote-sink`) for Linux → macOS?
-- Capturing a physical speaker sink's `.monitor` port would play audio simultaneously on the Linux PC's local speakers and the remote Mac.
-- Installing a user-space `libpipewire-module-null-sink` named **"AudioBridge Remote Speakers"** lets Linux users switch output cleanly in KDE Plasma / GNOME Sound Settings (or per-application in `pavucontrol` / Volume Mixer) without any `sudo` and without leaking audio to local speakers.
+- **Zero enumeration oracle:** Unauthenticated `ListSinksReq` and `PingReq` packets are dropped silently with zero response.
+- **Explicit output allowlist:** A receiver only advertises and routes to sinks matching `[node].expose_sinks`; setting `expose_sinks = []` disables the receive socket entirely.
+- **Contention safety:** When multiple authenticated peers target the same sink, `[advanced].contention_policy` enforces `mix` (soft-mix up to `max_concurrent_senders`), `reject-busy`, or `last-sender-wins`.
+
+---
+
+## 4. Transport Profiles & Security vs. Overengineering Balance
+
+AudioBridge enforces strong cryptography where the network is untrusted and avoids redundant PKI/TLS overhead where the tunnel already provides transport security.
+
+| Profile | Network | Wire Format | Security Layer | Best For |
+|---|---|---|---|---|
+| `lan` | Direct LAN Unicast | **`AB01` (mandatory)** | App-layer `ChaCha20-Poly1305` + `HKDF-SHA256` + 64-pkt anti-replay + ±30 s clock skew | Shared Wi-Fi / LAN (`macOS ↔ Linux`, `Linux ↔ Linux`, `macOS ↔ macOS`); plaintext VBAN is **refused**. |
+| `tailscale-e2e` | Tailscale (`100.64.0.0/10`) | **`AB01` (mandatory)** | Tailscale WireGuard + lightweight `AB01` AEAD (pairwise 256-bit PSK default, or domain-separated shared pool key) | Multi-device pools over Tailscale needing bidirectional audio, authenticated `LIST_SINKS`, and per-peer isolation without TLS/PKI daemons. |
+| `tailscale-vban` | Tailscale (`100.64.0.0/10`) | `VBAN` (28-byte header) | Deferred cleanly to Tailscale WireGuard + strict `100.64.0.0/10` local/peer IP pinning | Zero-daemon `macOS/Linux → Linux` fast-path streaming directly into PipeWire's built-in `libpipewire-module-vban-recv`. |
+
+### Data-Flow Summary
+
+```text
+Direct LAN (`lan`) / Tailscale E2E (`tailscale-e2e`) — AB01 AEAD (1088 B <= 1232 B MTU):
+  [Capture: CoreAudio ProcessTap / PipeWire .monitor]
+      -> lock-free rtrb SPSC -> zero-alloc AeadInPlace AB01 (48B AAD + 1024B PCM + 16B tag)
+      == UDP :6981 ==>
+      -> fail-closed verify (MTU, AAD, IP, ±30s skew, replay, HKDF rate-limit, Poly1305)
+      -> DSP sanitize (NaN/Inf/clamp) -> adaptive PI drift resampler -> lock-free rtrb SPSC
+      -> [Playback: PipeWire / 127.0.0.1 VBAN loopback / CoreAudio]
+
+Tailscale Native VBAN Fast-Path (`tailscale-vban`) — 1052 B <= 1232 B MTU:
+  [Sender: macOS / Linux] -> 28B VBAN + 1024B PCM
+      == Tailscale WireGuard TUN (100.64.0.0/10 strict IP pinning) :6980 ==>
+      -> [Linux PipeWire `libpipewire-module-vban-recv` -> Target Speaker Sink]
+      (Zero extra receiver daemon on Linux!)
+```
+
+---
+
+## 5. Key Design Decisions & Rationale
+
+### Single Rust Engine + Thin Swift FFI Shell (Zero Duplicated Crypto)
+- In v0.1, `AB01` crypto and wire framing were implemented twice (Rust and Swift). In v0.2, `audiobridge-core` (`#![forbid(unsafe_code)]`) and `audiobridge-engine` are the sole implementation of `AB01`, `VBAN`, anti-replay, DSP, and pool state.
+- macOS links `libaudiobridge_ffi.a` (`audiobridge-ffi`) into a thin Swift/AppKit shell built directly with `swiftc` (`macos/build-app.sh`). All `unsafe` FFI code is quarantined inside `audiobridge-ffi` with explicit null and bounds checks.
+
+### Lock-Free SPSC Rings & Adaptive PI Clock-Drift Resampling
+- Real-time audio threads must never block on locks or heap allocations. `audiobridge-engine` uses bounded `rtrb` SPSC ring buffers and in-place AEAD (`AeadInPlace`) so the hot path performs zero heap allocations per packet.
+- Independent audio hardware clocks (e.g., MacBook CoreAudio vs. Linux USB DAC) naturally drift by tens of ppm. The adaptive PI resampler (`drift_compensation = "auto"`, bounded by `max_drift_ppm = 500`) smoothly tracks ring fill level to eliminate periodic underrun/overrun clicks over multi-hour sessions.
+
+### 100% Pure-Rust Linux Build (Zero C `-devel` Dependencies)
+- On Linux, `audiobridge-cli` and `audiobridge-tray` (`ksni` StatusNotifierItem over D-Bus) compile with plain `cargo build --workspace` — no `libasound2-dev`, no GTK/Qt headers, no C toolchain required.
+- Linux audio capture and playback interface cleanly with user-space PipeWire (`pw-cat`, `pactl`, and PipeWire drop-in modules) without requiring `sudo`.
+
+### MTU-Safe Datagrams (`1088 B` / `1052 B` <= `1232 B`)
+- Tailscale's WireGuard TUN uses a 1280-byte MTU (`1280 - 40 IPv6 - 8 UDP = 1232 B` max safe UDP payload).
+- Default `256` frames @ `48 kHz` stereo `S16LE` (`5.33 ms/pkt`, `1024 B` PCM) yields `1088 B` (`AB01`) or `1052 B` (`VBAN`), guaranteeing zero fragmentation on both Ethernet and Tailscale.
+
+### CoreAudio Process Tap & PipeWire Virtual Sink (Zero `sudo`)
+- macOS 14.2+ `AudioHardwareCreateProcessTap` captures system audio in user space with native TCC consent (`NSAudioCaptureUsageDescription`) and a visible recording indicator — no third-party HAL driver or `sudo`.
+- Linux `libpipewire-module-null-sink` (**"AudioBridge Remote Speakers"**) lets users switch system or per-app audio to remote peers in KDE/GNOME Sound Settings without leaking audio to local PC speakers.

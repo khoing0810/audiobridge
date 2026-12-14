@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>AudioBridgeApp</string>
+    <string>AudioBridge</string>
     <key>CFBundleIdentifier</key>
     <string>com.audiobridge.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

@@ -1,71 +1,26 @@
-//! Hardened fail-closed UDP sender and receiver loops, monotonic/Unix clock helpers,
-//! and `capture-json` SHA-256 verification accumulator.
+//! CLI adapter over `audiobridge-engine` for bounded/streaming UDP send,
+//! fail-closed UDP receive, and local audio sink enumeration.
 
-use crate::audio_linux::{
-    LinuxAudioError, PipeWireCaptureSource, PipeWirePlaybackSink, VbanLoopbackSink,
+use crate::audio_playback::CoreAudioPlaybackSink;
+use audiobridge_core::config::{AdvancedConfig, ContentionPolicy, DriftMode};
+use audiobridge_core::crypto::Psk;
+use audiobridge_core::protocol::{PacketType, DEFAULT_SAMPLE_RATE, MAX_SINK_NAME_LEN};
+use audiobridge_core::transport::{TransportProfile, WireFormat};
+use audiobridge_engine::linux_audio::{
+    PipeWireCaptureSource, PipeWirePlaybackSink, VbanLoopbackSink,
 };
-use crate::audio_playback::{CoreAudioPlaybackSink, PlaybackError};
-use audiobridge_core::crypto::{Ab01Receiver, Ab01Sender, CryptoError, Psk, ReceiverConfig};
-use audiobridge_core::dsp::{generate_test_tone_s16le, sanitize_f32_bytes_le};
-use audiobridge_core::pipewire::validate_stream_name;
-use audiobridge_core::protocol::{
-    is_allowed_channels, is_allowed_sample_rate, PacketType, SampleFormat, MAX_AUDIO_FRAMES,
-    MAX_PAYLOAD_BYTES,
+use audiobridge_engine::receiver::{
+    run_receiver_on_socket, CaptureReport, ReceiverStartConfig, RunSinkOptions,
 };
-use audiobridge_core::transport::{
-    validate_transport_policy, TransportError, TransportProfile, WireFormat,
+use audiobridge_engine::sender::{send_pcm_packets, send_test_tone, PcmSendOptions, RouteTarget};
+use audiobridge_engine::traits::{
+    filter_exposed_sinks, AudioSource, ExposedSink, NullSink, StdoutSink,
 };
-use audiobridge_core::vban::{
-    VbanHeader, VbanSampleFormat, VBAN_MAX_FRAMES, VBAN_MAX_PAYLOAD_BYTES,
-};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
+use audiobridge_engine::EngineError;
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use thiserror::Error;
-
-/// Errors produced by network send/receive operations.
-#[derive(Debug, Error)]
-pub enum NetError {
-    #[error(transparent)]
-    Transport(#[from] TransportError),
-
-    #[error(transparent)]
-    Crypto(#[from] CryptoError),
-
-    #[error(transparent)]
-    LinuxAudio(#[from] LinuxAudioError),
-
-    #[error(transparent)]
-    Playback(#[from] PlaybackError),
-
-    #[error("VBAN error: {0}")]
-    Vban(#[from] audiobridge_core::vban::VbanError),
-
-    #[error("invalid stream name: {0}")]
-    InvalidStreamName(String),
-
-    #[error("tailscale-vban requires --peer-ip allowlist")]
-    MissingPeerAllowlist,
-
-    #[error("invalid port {0} (must be non-zero)")]
-    InvalidPort(u16),
-
-    #[error("unsupported sample rate {0} Hz (allowed: 44100, 48000, 96000)")]
-    UnsupportedSampleRate(u32),
-
-    #[error("unsupported channel count {0} (allowed: 1 or 2)")]
-    UnsupportedChannels(u8),
-
-    #[error("invalid frame_count {0} for wire format (must fit within MTU)")]
-    InvalidFrameCount(u16),
-
-    #[error("network/I/O error: {0}")]
-    Io(#[from] io::Error),
-}
+use std::time::Duration;
 
 /// Output backend for `audiobridge recv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,15 +30,6 @@ pub enum ReceiveOutput {
     CoreAudio,
     Stdout,
     CaptureJson,
-}
-
-/// JSON summary emitted by `audiobridge recv --output capture-json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CaptureReport {
-    pub accepted: u64,
-    pub rejected: u64,
-    pub frames: u64,
-    pub sha256_pcm: String,
 }
 
 /// Parameters for the hardened UDP receiver loop.
@@ -96,6 +42,10 @@ pub struct RecvParams {
     pub peer_ip: Option<Ipv4Addr>,
     pub allow_wildcard_bind: bool,
     pub key_file: Option<PathBuf>,
+    pub pool_domain: Option<String>,
+    pub expose_sinks: Vec<String>,
+    pub contention_policy: ContentionPolicy,
+    pub drift_mode: DriftMode,
     pub output: ReceiveOutput,
     pub vban_loopback_port: u16,
     pub stream_name: String,
@@ -125,6 +75,8 @@ pub struct SendParams {
     pub peer_ip: Ipv4Addr,
     pub port: u16,
     pub key_file: Option<PathBuf>,
+    pub pool_domain: Option<String>,
+    pub sink_slot: u8,
     pub stream_name: String,
     pub source: SendSource,
     pub packet_type: PacketType,
@@ -135,427 +87,232 @@ pub struct SendParams {
     pub pace_ms: Option<u64>,
 }
 
-/// Returns current Unix epoch seconds (UTC).
-pub fn unix_now_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+struct StdinSource {
+    stdin: io::Stdin,
 }
 
-/// Monotonic millisecond clock anchored at receiver startup.
-struct MonotonicClock {
-    start: Instant,
-}
-
-impl MonotonicClock {
+impl StdinSource {
     fn new() -> Self {
-        Self {
-            start: Instant::now(),
+        Self { stdin: io::stdin() }
+    }
+}
+
+impl AudioSource for StdinSource {
+    fn read_pcm(&mut self, out: &mut [u8]) -> Result<usize, EngineError> {
+        let mut handle = self.stdin.lock();
+        Ok(handle.read(out)?)
+    }
+}
+
+/// Enumerates local OS output sinks (PipeWire via `pactl` on Linux, CoreAudio via `cpal` on macOS).
+pub fn enumerate_local_sinks() -> Result<Vec<ExposedSink>, EngineError> {
+    #[cfg(target_os = "linux")]
+    {
+        use audiobridge_engine::linux_audio::LinuxSinkEnumerator;
+        use audiobridge_engine::traits::SinkEnumerator;
+        LinuxSinkEnumerator.enumerate_sinks()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::audio_playback::enumerate_coreaudio_sinks()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Resolves `--expose-sinks` / `[node].expose_sinks` allowlist rules against locally enumerated
+/// sinks, falling back to deterministic descriptors for explicit non-wildcard names when running
+/// headless or in `capture-json` test mode.
+pub fn resolve_exposed_sinks_for_rules(
+    rules: &[String],
+    sample_rate: u32,
+    fallback_synthetic: bool,
+) -> Vec<ExposedSink> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+
+    let local = enumerate_local_sinks().unwrap_or_default();
+    let matched = filter_exposed_sinks(&local, rules);
+    if !matched.is_empty() {
+        return matched;
+    }
+
+    if !fallback_synthetic && rules.iter().all(|r| r == "*") {
+        return Vec::new();
+    }
+
+    let mut synthetic = Vec::new();
+    for rule in rules {
+        if synthetic.len() >= usize::from(u8::MAX) {
+            break;
         }
-    }
-
-    fn elapsed_ms(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-}
-
-enum ActiveSink {
-    VbanLoopback(VbanLoopbackSink),
-    PipeWire(PipeWirePlaybackSink),
-    CoreAudio(CoreAudioPlaybackSink),
-    Stdout(io::Stdout),
-    CaptureOnly,
-}
-
-impl ActiveSink {
-    fn write_pcm(
-        &mut self,
-        sample_rate: u32,
-        channels: u8,
-        format: SampleFormat,
-        pcm: &[u8],
-    ) -> Result<(), NetError> {
-        match self {
-            Self::VbanLoopback(sink) => {
-                sink.write_pcm(sample_rate, channels, format, pcm)?;
-            }
-            Self::PipeWire(sink) => {
-                sink.write_pcm(format, pcm)?;
-            }
-            Self::CoreAudio(sink) => {
-                sink.write_pcm(format, pcm)?;
-            }
-            Self::Stdout(out) => {
-                out.write_all(pcm)?;
-            }
-            Self::CaptureOnly => {}
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        Ok(())
+        let (os_id, name) = if trimmed == "*" {
+            ("default".to_string(), "Default Output".to_string())
+        } else {
+            let clean: String = trimmed
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_SINK_NAME_LEN)
+                .collect();
+            (trimmed.to_string(), clean)
+        };
+        let slot = (synthetic.len() + 1) as u8;
+        synthetic.push(ExposedSink {
+            slot,
+            os_id,
+            name,
+            sample_rate: if matches!(sample_rate, 44_100 | 48_000 | 96_000) {
+                sample_rate
+            } else {
+                DEFAULT_SAMPLE_RATE
+            },
+            is_default: slot == 1,
+        });
     }
+    synthetic
 }
 
-/// Runs the fail-closed UDP receiver loop.
-///
-/// Security invariant: NEVER calls `send_to` on the receive socket — all invalid,
-/// replayed, unauthenticated, or disallowed-peer packets are silently dropped.
-pub fn run_receiver(params: RecvParams) -> Result<CaptureReport, NetError> {
+/// Runs the fail-closed UDP receiver loop via `audiobridge-engine`.
+pub fn run_receiver(params: RecvParams) -> Result<CaptureReport, EngineError> {
     if params.port == 0 {
-        return Err(NetError::InvalidPort(params.port));
+        return Err(EngineError::InvalidPort(params.port));
     }
-    if !is_allowed_sample_rate(params.sample_rate) {
-        return Err(NetError::UnsupportedSampleRate(params.sample_rate));
-    }
-    if !is_allowed_channels(params.channels) {
-        return Err(NetError::UnsupportedChannels(params.channels));
-    }
-    validate_stream_name(&params.stream_name)
-        .map_err(|e| NetError::InvalidStreamName(e.to_string()))?;
-
-    if params.profile == TransportProfile::TailscaleVban && params.peer_ip.is_none() {
-        return Err(NetError::MissingPeerAllowlist);
-    }
-
-    let has_key = params
-        .key_file
-        .as_ref()
-        .is_some_and(|p| !p.as_os_str().is_empty());
-
-    validate_transport_policy(
-        params.profile,
-        params.wire_format,
-        Some(params.bind_ip),
-        params.peer_ip,
-        params.allow_wildcard_bind,
-        has_key,
-    )?;
 
     let effective_wire = params
         .wire_format
         .unwrap_or_else(|| params.profile.default_wire_format());
 
-    let mut ab01_receiver = if effective_wire == WireFormat::Ab01 {
-        let key_path = params
-            .key_file
-            .as_ref()
-            .ok_or(TransportError::MissingKeyForAeadProfile(params.profile))?;
-        let psk = Psk::read_file_strict(key_path)?;
-        let rx_cfg = ReceiverConfig {
-            max_clock_skew_sec: params.max_clock_skew_sec,
-            allowed_peer_ip: params.peer_ip.map(IpAddr::V4),
-            ..ReceiverConfig::default()
-        };
-        Some(Ab01Receiver::new(psk, rx_cfg))
+    let psk = if effective_wire == WireFormat::Ab01 {
+        let key_path = params.key_file.as_ref().ok_or(EngineError::MissingKey)?;
+        Some(Psk::read_file_strict(key_path)?)
     } else {
         None
     };
 
-    let mut sink = match params.output {
-        ReceiveOutput::VbanLoopback => ActiveSink::VbanLoopback(VbanLoopbackSink::new(
-            params.vban_loopback_port,
-            params.stream_name.clone(),
-        )?),
-        ReceiveOutput::PipeWire => ActiveSink::PipeWire(PipeWirePlaybackSink::spawn(
-            params.sample_rate,
-            params.channels,
-            params.target_sink.as_deref(),
-        )?),
-        ReceiveOutput::CoreAudio => ActiveSink::CoreAudio(CoreAudioPlaybackSink::start(
-            params.sample_rate,
-            params.channels,
-            params.latency_ms,
-        )?),
-        ReceiveOutput::Stdout => ActiveSink::Stdout(io::stdout()),
-        ReceiveOutput::CaptureJson => ActiveSink::CaptureOnly,
+    let advanced = AdvancedConfig {
+        target_latency_ms: params.latency_ms.clamp(10, 100),
+        drift_compensation: params.drift_mode,
+        max_clock_skew_sec: params.max_clock_skew_sec.clamp(5, 120),
+        contention_policy: params.contention_policy,
+        ..AdvancedConfig::default()
+    };
+
+    let exposed_sinks = resolve_exposed_sinks_for_rules(
+        &params.expose_sinks,
+        params.sample_rate,
+        params.output == ReceiveOutput::CaptureJson || !params.expose_sinks.is_empty(),
+    );
+
+    let cfg = ReceiverStartConfig {
+        profile: params.profile,
+        wire_format: effective_wire,
+        bind_ip: params.bind_ip,
+        port: params.port,
+        allowed_peer_ip: params.peer_ip,
+        allow_wildcard_bind: params.allow_wildcard_bind,
+        psk,
+        pool_domain: params.pool_domain,
+        stream_name: params.stream_name.clone(),
+        sample_rate: params.sample_rate,
+        channels: params.channels,
+        advanced,
+        exposed_sinks,
+    };
+
+    let opts = RunSinkOptions {
+        expect_packets: params.expect,
+        timeout: params.timeout_sec.map(Duration::from_secs),
+        stop_flag: None,
     };
 
     let socket = UdpSocket::bind(SocketAddrV4::new(params.bind_ip, params.port))?;
-    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
     eprintln!(
         "Listening on {}:{} (profile: {})",
         params.bind_ip, params.port, params.profile
     );
 
-    let clock = MonotonicClock::new();
-    let deadline = params
-        .timeout_sec
-        .map(|sec| Instant::now() + Duration::from_secs(sec));
-
-    let mut recv_buf = [0u8; 2048];
-    let mut pcm_buf = Vec::with_capacity(MAX_PAYLOAD_BYTES);
-    let mut hasher = Sha256::new();
-    let mut accepted: u64 = 0;
-    let mut rejected: u64 = 0;
-    let mut frames: u64 = 0;
-
-    loop {
-        if let Some(exp) = params.expect {
-            if accepted >= exp {
-                break;
-            }
+    match params.output {
+        ReceiveOutput::VbanLoopback => {
+            let mut sink = VbanLoopbackSink::new(params.vban_loopback_port, params.stream_name)?;
+            run_receiver_on_socket(cfg, socket, &mut sink, opts)
         }
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                break;
-            }
+        ReceiveOutput::PipeWire => {
+            let mut sink = PipeWirePlaybackSink::spawn(
+                params.sample_rate,
+                params.channels,
+                params.target_sink.as_deref(),
+            )?;
+            run_receiver_on_socket(cfg, socket, &mut sink, opts)
         }
-
-        let (len, src) = match socket.recv_from(&mut recv_buf) {
-            Ok(pair) => pair,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(err) => return Err(NetError::Io(err)),
-        };
-
-        let pkt = &recv_buf[..len];
-
-        match effective_wire {
-            WireFormat::Ab01 => {
-                let rx = ab01_receiver
-                    .as_mut()
-                    .expect("AB01 receiver initialized for Ab01 wire format");
-                match rx.open_packet(
-                    pkt,
-                    Some(src.ip()),
-                    unix_now_sec(),
-                    clock.elapsed_ms(),
-                    &mut pcm_buf,
-                ) {
-                    Ok(header) => {
-                        accepted += 1;
-                        frames += u64::from(header.frame_count);
-                        if !pcm_buf.is_empty() {
-                            hasher.update(&pcm_buf);
-                            sink.write_pcm(
-                                header.sample_rate,
-                                header.channels,
-                                header.sample_format,
-                                &pcm_buf,
-                            )?;
-                        }
-                    }
-                    Err(_) => {
-                        // STRICTLY SILENT: never send any UDP response on failure.
-                        rejected += 1;
-                    }
-                }
-            }
-            WireFormat::Vban => {
-                // Only reachable on tailscale-vban after strict CGNAT + peer allowlist validation.
-                let allowed_ip = params.peer_ip.map(IpAddr::V4);
-                if allowed_ip != Some(src.ip()) {
-                    rejected += 1;
-                    continue;
-                }
-                match VbanHeader::decode_packet(pkt) {
-                    Ok((hdr, payload)) if hdr.stream_name == params.stream_name => {
-                        pcm_buf.clear();
-                        pcm_buf.extend_from_slice(payload);
-                        let fmt = match hdr.sample_format {
-                            VbanSampleFormat::S16Le => SampleFormat::S16Le,
-                            VbanSampleFormat::F32Le => {
-                                sanitize_f32_bytes_le(&mut pcm_buf);
-                                SampleFormat::F32Le
-                            }
-                        };
-                        accepted += 1;
-                        frames += u64::from(hdr.frame_count);
-                        if !pcm_buf.is_empty() {
-                            hasher.update(&pcm_buf);
-                            sink.write_pcm(hdr.sample_rate, hdr.channels, fmt, &pcm_buf)?;
-                        }
-                    }
-                    _ => {
-                        rejected += 1;
-                    }
-                }
-            }
+        ReceiveOutput::CoreAudio => {
+            let mut sink = CoreAudioPlaybackSink::start(
+                params.sample_rate,
+                params.channels,
+                params.latency_ms,
+            )?;
+            run_receiver_on_socket(cfg, socket, &mut sink, opts)
+        }
+        ReceiveOutput::Stdout => {
+            let mut sink = StdoutSink::new();
+            run_receiver_on_socket(cfg, socket, &mut sink, opts)
+        }
+        ReceiveOutput::CaptureJson => {
+            let mut sink = NullSink;
+            run_receiver_on_socket(cfg, socket, &mut sink, opts)
         }
     }
-
-    Ok(CaptureReport {
-        accepted,
-        rejected,
-        frames,
-        sha256_pcm: hex::encode(hasher.finalize()),
-    })
 }
 
-/// Runs the hardened UDP sender loop and returns the number of packets transmitted.
-pub fn run_sender(params: SendParams) -> Result<u64, NetError> {
-    if params.port == 0 {
-        return Err(NetError::InvalidPort(params.port));
-    }
-    if !is_allowed_sample_rate(params.sample_rate) {
-        return Err(NetError::UnsupportedSampleRate(params.sample_rate));
-    }
-    if !is_allowed_channels(params.channels) {
-        return Err(NetError::UnsupportedChannels(params.channels));
-    }
-    validate_stream_name(&params.stream_name)
-        .map_err(|e| NetError::InvalidStreamName(e.to_string()))?;
-
-    let has_key = params
-        .key_file
-        .as_ref()
-        .is_some_and(|p| !p.as_os_str().is_empty());
-
-    validate_transport_policy(
-        params.profile,
-        params.wire_format,
-        params.bind_ip,
-        Some(params.peer_ip),
-        false,
-        has_key,
-    )?;
-
+/// Runs the hardened UDP sender loop via `audiobridge-engine` and returns packets transmitted.
+pub fn run_sender(params: SendParams) -> Result<u64, EngineError> {
     let effective_wire = params
         .wire_format
         .unwrap_or_else(|| params.profile.default_wire_format());
 
-    let frame_bytes = usize::from(params.channels) * SampleFormat::S16Le.bytes_per_sample();
-    let max_frames = match effective_wire {
-        WireFormat::Ab01 => MAX_AUDIO_FRAMES.min((MAX_PAYLOAD_BYTES / frame_bytes) as u16),
-        WireFormat::Vban => VBAN_MAX_FRAMES.min((VBAN_MAX_PAYLOAD_BYTES / frame_bytes) as u16),
-    };
-    if params.frame_count == 0 || params.frame_count > max_frames {
-        return Err(NetError::InvalidFrameCount(params.frame_count));
-    }
-
-    let mut ab01_sender = if effective_wire == WireFormat::Ab01 {
-        let key_path = params
-            .key_file
-            .as_ref()
-            .ok_or(TransportError::MissingKeyForAeadProfile(params.profile))?;
-        let psk = Psk::read_file_strict(key_path)?;
-        Some(Ab01Sender::new(&psk))
+    let psk = if effective_wire == WireFormat::Ab01 {
+        let key_path = params.key_file.as_ref().ok_or(EngineError::MissingKey)?;
+        Some(Psk::read_file_strict(key_path)?)
     } else {
         None
     };
 
-    let bind_addr = SocketAddrV4::new(params.bind_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), 0);
-    let socket = UdpSocket::bind(bind_addr)?;
-    let dest = SocketAddrV4::new(params.peer_ip, params.port);
+    let target = RouteTarget {
+        profile: params.profile,
+        wire_format: effective_wire,
+        peer_ip: params.peer_ip,
+        port: params.port,
+        bind_ip: params.bind_ip,
+        psk,
+        pool_domain: params.pool_domain,
+        stream_name: params.stream_name,
+        sink_slot: params.sink_slot,
+    };
 
-    let chunk_bytes = usize::from(params.frame_count) * frame_bytes;
-    let mut wire_buf = Vec::with_capacity(1232);
-    let mut vban_nu_frame: u32 = 0;
-    let mut sent: u64 = 0;
-
-    let mut send_chunk = |pcm_chunk: &[u8]| -> Result<(), NetError> {
-        match effective_wire {
-            WireFormat::Ab01 => {
-                let sender = ab01_sender
-                    .as_mut()
-                    .expect("AB01 sender initialized for Ab01 wire format");
-                sender.seal_packet(
-                    params.packet_type,
-                    SampleFormat::S16Le,
-                    params.channels,
-                    params.sample_rate,
-                    params.frame_count,
-                    0,
-                    unix_now_sec(),
-                    pcm_chunk,
-                    &mut wire_buf,
-                )?;
-            }
-            WireFormat::Vban => {
-                let hdr = VbanHeader {
-                    sample_rate: params.sample_rate,
-                    frame_count: params.frame_count,
-                    channels: params.channels,
-                    sample_format: VbanSampleFormat::S16Le,
-                    stream_name: params.stream_name.clone(),
-                    nu_frame: vban_nu_frame,
-                };
-                hdr.encode_packet(pcm_chunk, &mut wire_buf)?;
-                vban_nu_frame = vban_nu_frame.wrapping_add(1);
-            }
-        }
-        socket.send_to(&wire_buf, dest)?;
-        Ok(())
+    let opts = PcmSendOptions {
+        target,
+        packet_type: params.packet_type,
+        sample_rate: params.sample_rate,
+        channels: params.channels,
+        frame_count: params.frame_count,
+        max_packets: params.packets,
+        pace_ms: params.pace_ms,
     };
 
     match params.source {
         SendSource::TestTone {
             duration_ms,
             amplitude,
-        } => {
-            let target_packets = params.packets.unwrap_or_else(|| {
-                let total_frames = (u64::from(params.sample_rate) * u64::from(duration_ms)) / 1000;
-                total_frames.div_ceil(u64::from(params.frame_count)).max(1)
-            });
-            let needed_frames = target_packets.saturating_mul(u64::from(params.frame_count));
-            let needed_ms = ((needed_frames * 1000) / u64::from(params.sample_rate)).max(1) as u32;
-            let gen_ms = duration_ms.max(needed_ms.saturating_add(20));
-            let tone =
-                generate_test_tone_s16le(params.sample_rate, params.channels, gen_ms, amplitude);
-
-            let pace = match params.pace_ms {
-                Some(ms) => Duration::from_millis(ms),
-                None if params.packets.is_some() => Duration::from_millis(1),
-                None => Duration::from_micros(
-                    (u64::from(params.frame_count) * 1_000_000) / u64::from(params.sample_rate),
-                ),
-            };
-
-            let mut offset = 0usize;
-            for idx in 0..target_packets {
-                if offset + chunk_bytes <= tone.len() {
-                    send_chunk(&tone[offset..offset + chunk_bytes])?;
-                    offset += chunk_bytes;
-                } else {
-                    // Wrap cleanly if tone is shorter than requested packet count.
-                    let mut padded = vec![0u8; chunk_bytes];
-                    if !tone.is_empty() {
-                        for (i, b) in padded.iter_mut().enumerate() {
-                            *b = tone[(offset + i) % tone.len()];
-                        }
-                        offset = (offset + chunk_bytes) % tone.len();
-                    }
-                    send_chunk(&padded)?;
-                }
-                sent += 1;
-                if idx + 1 < target_packets && !pace.is_zero() {
-                    thread::sleep(pace);
-                }
-            }
-        }
+        } => send_test_tone(&opts, duration_ms, amplitude),
         SendSource::Stdin => {
-            let stdin = io::stdin();
-            let mut handle = stdin.lock();
-            let mut pcm_buf = vec![0u8; chunk_bytes];
-            loop {
-                if let Some(limit) = params.packets {
-                    if sent >= limit {
-                        break;
-                    }
-                }
-                let mut filled = 0;
-                while filled < chunk_bytes {
-                    let n = handle.read(&mut pcm_buf[filled..])?;
-                    if n == 0 {
-                        return Ok(sent);
-                    }
-                    filled += n;
-                }
-                send_chunk(&pcm_buf)?;
-                sent += 1;
-                if let Some(ms) = params.pace_ms {
-                    if ms > 0 {
-                        thread::sleep(Duration::from_millis(ms));
-                    }
-                }
-            }
+            let mut src = StdinSource::new();
+            send_pcm_packets(&mut src, &opts)
         }
         SendSource::PipeWire(target_source) => {
             let mut capture = PipeWireCaptureSource::spawn(
@@ -563,21 +320,7 @@ pub fn run_sender(params: SendParams) -> Result<u64, NetError> {
                 params.channels,
                 target_source.as_deref(),
             )?;
-            let mut pcm_buf = vec![0u8; chunk_bytes];
-            loop {
-                if let Some(limit) = params.packets {
-                    if sent >= limit {
-                        break;
-                    }
-                }
-                if !capture.read_exact_chunk(&mut pcm_buf)? {
-                    break;
-                }
-                send_chunk(&pcm_buf)?;
-                sent += 1;
-            }
+            send_pcm_packets(&mut capture, &opts)
         }
     }
-
-    Ok(sent)
 }

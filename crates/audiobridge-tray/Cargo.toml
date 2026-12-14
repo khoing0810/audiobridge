@@ -1,0 +1,18 @@
+[package]
+name = "audiobridge-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "audiobridge-tray"
+path = "src/main.rs"
+
+[dependencies]
+audiobridge-core.workspace = true
+audiobridge-engine.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni.workspace = true

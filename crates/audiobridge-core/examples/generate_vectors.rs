@@ -1,9 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Generates canonical cross-language golden test vectors at `spec/test-vectors.json`.
+//! Generates canonical cross-language v0.2 golden test vectors at `spec/test-vectors.json`.
 
-use audiobridge_core::crypto::{build_nonce, derive_session_key, Ab01Sender, Psk, HKDF_INFO};
-use audiobridge_core::protocol::{PacketType, SampleFormat, FLAG_MUTED, HEADER_BYTES, TAG_BYTES};
+use audiobridge_core::crypto::{
+    build_nonce, derive_session_key, derive_session_key_with_domain, Ab01Sender, Psk, HKDF_INFO,
+    HKDF_POOL_INFO_PREFIX,
+};
+use audiobridge_core::protocol::{
+    encode_sink_list, PacketType, SampleFormat, SinkDescriptor, DEFAULT_SINK_SLOT, FLAG_MUTED,
+    HEADER_BYTES, TAG_BYTES,
+};
 use audiobridge_core::vban::{VbanHeader, VbanSampleFormat};
 use serde_json::json;
 use std::fs;
@@ -15,8 +21,11 @@ fn main() {
     let session_id: [u8; 16] = std::array::from_fn(|i| 0xa0u8 + (i as u8));
     let psk = Psk::from_bytes(psk_bytes);
     let session_key = derive_session_key(&psk, &session_id);
+    let pool_domain = "home-studio";
+    let pool_session_key =
+        derive_session_key_with_domain(&psk, &session_id, Some(pool_domain)).unwrap();
 
-    // Vector 1: AB01 Audio S16LE 48kHz 2ch 4-frame packet (seq=1, ts=1765680000, flags=0)
+    // Vector 1: AB01 Audio S16LE 48kHz 2ch 4-frame packet (seq=1, ts=1765680000, flags=0, sink_slot=2)
     let v1_samples: [i16; 8] = [0, 1000, -1000, 16384, -16384, 32767, -32768, 42];
     let mut v1_plaintext = Vec::with_capacity(16);
     for s in v1_samples {
@@ -32,6 +41,7 @@ fn main() {
             48_000,
             4,
             0,
+            2,
             1_765_680_000,
             &v1_plaintext,
             &mut v1_wire,
@@ -39,7 +49,7 @@ fn main() {
         .unwrap();
     let v1_nonce = build_nonce(v1_hdr.sequence);
 
-    // Vector 2: AB01 TestTone F32LE 48kHz 2ch 2-frame packet with FLAG_MUTED (seq=42, ts=1765680005, flags=1)
+    // Vector 2: AB01 TestTone F32LE 48kHz 2ch 2-frame packet with FLAG_MUTED (seq=42, ts=1765680005, flags=1, sink_slot=0)
     let v2_samples: [f32; 4] = [0.25, -0.25, 0.5, -0.5];
     let mut v2_plaintext = Vec::with_capacity(16);
     for s in v2_samples {
@@ -55,6 +65,7 @@ fn main() {
             48_000,
             2,
             FLAG_MUTED,
+            DEFAULT_SINK_SLOT,
             1_765_680_005,
             &v2_plaintext,
             &mut v2_wire,
@@ -62,7 +73,7 @@ fn main() {
         .unwrap();
     let v2_nonce = build_nonce(v2_hdr.sequence);
 
-    // Vector 3: AB01 Keepalive 0-frame packet (seq=100, ts=1765680010, flags=0)
+    // Vector 3: AB01 Keepalive 0-frame packet (seq=100, ts=1765680010, flags=0, sink_slot=0)
     let mut sender3 = Ab01Sender::with_session_id_and_sequence(&psk, session_id, 100).unwrap();
     let mut v3_wire = Vec::new();
     let v3_hdr = sender3
@@ -71,6 +82,7 @@ fn main() {
             2,
             48_000,
             0,
+            DEFAULT_SINK_SLOT,
             1_765_680_010,
             &mut v3_wire,
         )
@@ -78,8 +90,40 @@ fn main() {
     assert_eq!(v3_wire.len(), 64);
     let v3_nonce = build_nonce(v3_hdr.sequence);
 
-    // Vector 4: VBAN 48kHz 2ch S16LE 4-frame packet (stream_name="AudioBridge", nu_frame=7)
-    let v4_hdr = VbanHeader {
+    // Vector 4: AB01 Control ListSinksReq (seq=101, ts=1765680011, 64 bytes)
+    let mut sender4 = Ab01Sender::with_session_id_and_sequence(&psk, session_id, 101).unwrap();
+    let mut v4_wire = Vec::new();
+    let v4_hdr = sender4
+        .seal_list_sinks_req(1_765_680_011, &mut v4_wire)
+        .unwrap();
+    assert_eq!(v4_wire.len(), 64);
+    let v4_nonce = build_nonce(v4_hdr.sequence);
+
+    // Vector 5: AB01 Control SinkListResp (seq=102, ts=1765680012, encrypted JSON sink list)
+    let sinks = vec![
+        SinkDescriptor {
+            slot: 1,
+            name: "Desk Speakers".to_string(),
+            rate: 48_000,
+            default: true,
+        },
+        SinkDescriptor {
+            slot: 2,
+            name: "HDMI Monitor".to_string(),
+            rate: 48_000,
+            default: false,
+        },
+    ];
+    let v5_plaintext = encode_sink_list(&sinks).unwrap();
+    let mut sender5 = Ab01Sender::with_session_id_and_sequence(&psk, session_id, 102).unwrap();
+    let mut v5_wire = Vec::new();
+    let v5_hdr = sender5
+        .seal_sink_list_resp(&sinks, 1_765_680_012, &mut v5_wire)
+        .unwrap();
+    let v5_nonce = build_nonce(v5_hdr.sequence);
+
+    // VBAN Vector: 48kHz 2ch S16LE 4-frame packet (stream_name="AudioBridge", nu_frame=7)
+    let vban_hdr = VbanHeader {
         sample_rate: 48_000,
         frame_count: 4,
         channels: 2,
@@ -87,12 +131,17 @@ fn main() {
         stream_name: "AudioBridge".to_string(),
         nu_frame: 7,
     };
-    let mut v4_wire = Vec::new();
-    v4_hdr.encode_packet(&v1_plaintext, &mut v4_wire).unwrap();
+    let mut vban_wire = Vec::new();
+    vban_hdr
+        .encode_packet(&v1_plaintext, &mut vban_wire)
+        .unwrap();
 
-    // Vector 5: Negative / tampered wire packets derived from Vector 1
-    let mut neg_flipped_aad = v1_wire.clone();
-    neg_flipped_aad[40] ^= 0x01; // flip LSB of timestamp_sec (still within clock skew, fails AEAD AAD check!)
+    // Negative / tampered wire packets derived from Vector 1
+    let mut neg_flipped_aad_ts = v1_wire.clone();
+    neg_flipped_aad_ts[40] ^= 0x01; // flip LSB of timestamp_sec (still within clock skew, fails AEAD AAD)
+
+    let mut neg_flipped_aad_sink_slot = v1_wire.clone();
+    neg_flipped_aad_sink_slot[15] ^= 0x01; // tamper sink_slot from 2 -> 3 (valid header, fails AEAD AAD)
 
     let mut neg_flipped_ciphertext = v1_wire.clone();
     neg_flipped_ciphertext[HEADER_BYTES] ^= 0x80; // flip first ciphertext byte
@@ -108,23 +157,27 @@ fn main() {
     neg_reserved_flag[14] |= 0x02; // set reserved flag bit 1
 
     let doc = json!({
-        "spec_version": "1.0",
+        "spec_version": "2.0",
         "hkdf_info_ascii": std::str::from_utf8(HKDF_INFO).unwrap(),
+        "hkdf_pool_info_prefix_ascii": std::str::from_utf8(HKDF_POOL_INFO_PREFIX).unwrap(),
         "key_material": {
             "psk_hex": hex::encode(psk.as_bytes()),
             "psk_base64url": psk.to_base64url(),
             "session_id_hex": hex::encode(session_id),
             "session_key_hex": hex::encode(session_key.as_bytes()),
+            "pool_domain": pool_domain,
+            "pool_session_key_hex": hex::encode(pool_session_key.as_bytes()),
         },
         "ab01_vectors": [
             {
-                "name": "ab01_audio_s16le_48k_2ch_4frames",
+                "name": "ab01_audio_s16le_48k_2ch_4frames_slot2",
                 "packet_type": 1,
                 "sample_format": 1,
                 "channels": 2,
                 "sample_rate": 48000,
                 "frame_count": 4,
                 "flags": 0,
+                "sink_slot": 2,
                 "session_id_hex": hex::encode(session_id),
                 "sequence": 1,
                 "timestamp_sec": 1765680000u64,
@@ -144,6 +197,7 @@ fn main() {
                 "sample_rate": 48000,
                 "frame_count": 2,
                 "flags": 1,
+                "sink_slot": 0,
                 "session_id_hex": hex::encode(session_id),
                 "sequence": 42,
                 "timestamp_sec": 1765680005u64,
@@ -163,6 +217,7 @@ fn main() {
                 "sample_rate": 48000,
                 "frame_count": 0,
                 "flags": 0,
+                "sink_slot": 0,
                 "session_id_hex": hex::encode(session_id),
                 "sequence": 100,
                 "timestamp_sec": 1765680010u64,
@@ -173,6 +228,47 @@ fn main() {
                 "ciphertext_hex": "",
                 "tag_hex": hex::encode(&v3_wire[HEADER_BYTES..]),
                 "wire_packet_hex": hex::encode(&v3_wire),
+            },
+            {
+                "name": "ab01_control_list_sinks_req",
+                "packet_type": 4,
+                "sample_format": 0,
+                "channels": 0,
+                "sample_rate": 0,
+                "frame_count": 0,
+                "flags": 0,
+                "sink_slot": 0,
+                "session_id_hex": hex::encode(session_id),
+                "sequence": 101,
+                "timestamp_sec": 1765680011u64,
+                "nonce_hex": hex::encode(v4_nonce),
+                "plaintext_pcm_hex": "",
+                "expected_opened_pcm_hex": "",
+                "header_hex": hex::encode(&v4_wire[..HEADER_BYTES]),
+                "ciphertext_hex": "",
+                "tag_hex": hex::encode(&v4_wire[HEADER_BYTES..]),
+                "wire_packet_hex": hex::encode(&v4_wire),
+            },
+            {
+                "name": "ab01_control_sink_list_resp",
+                "packet_type": 5,
+                "sample_format": 0,
+                "channels": 0,
+                "sample_rate": 0,
+                "frame_count": v5_hdr.frame_count,
+                "flags": 0,
+                "sink_slot": 0,
+                "session_id_hex": hex::encode(session_id),
+                "sequence": 102,
+                "timestamp_sec": 1765680012u64,
+                "nonce_hex": hex::encode(v5_nonce),
+                "plaintext_json_utf8": std::str::from_utf8(&v5_plaintext).unwrap(),
+                "plaintext_pcm_hex": hex::encode(&v5_plaintext),
+                "expected_opened_pcm_hex": hex::encode(&v5_plaintext),
+                "header_hex": hex::encode(&v5_wire[..HEADER_BYTES]),
+                "ciphertext_hex": hex::encode(&v5_wire[HEADER_BYTES..v5_wire.len() - TAG_BYTES]),
+                "tag_hex": hex::encode(&v5_wire[v5_wire.len() - TAG_BYTES..]),
+                "wire_packet_hex": hex::encode(&v5_wire),
             }
         ],
         "vban_vectors": [
@@ -184,9 +280,9 @@ fn main() {
                 "sample_format_bit": 1,
                 "stream_name": "AudioBridge",
                 "nu_frame": 7,
-                "header_hex": hex::encode(&v4_wire[..28]),
+                "header_hex": hex::encode(&vban_wire[..28]),
                 "plaintext_pcm_hex": hex::encode(&v1_plaintext),
-                "wire_packet_hex": hex::encode(&v4_wire),
+                "wire_packet_hex": hex::encode(&vban_wire),
             }
         ],
         "negative_ab01_vectors": [
@@ -194,7 +290,13 @@ fn main() {
                 "name": "flipped_aad_timestamp_bit",
                 "expected_failure": "authentication_failed",
                 "now_unix_sec": 1765680000u64,
-                "wire_packet_hex": hex::encode(&neg_flipped_aad),
+                "wire_packet_hex": hex::encode(&neg_flipped_aad_ts),
+            },
+            {
+                "name": "flipped_aad_sink_slot_byte",
+                "expected_failure": "authentication_failed",
+                "now_unix_sec": 1765680000u64,
+                "wire_packet_hex": hex::encode(&neg_flipped_aad_sink_slot),
             },
             {
                 "name": "flipped_ciphertext_bit",

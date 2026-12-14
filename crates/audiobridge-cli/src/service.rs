@@ -11,11 +11,13 @@ use thiserror::Error;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-/// Service direction role.
+/// Service role (`recv`, `send`, `daemon`, or `tray`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceRole {
     Recv,
     Send,
+    Daemon,
+    Tray,
 }
 
 impl ServiceRole {
@@ -23,6 +25,8 @@ impl ServiceRole {
         match self {
             Self::Recv => "recv",
             Self::Send => "send",
+            Self::Daemon => "daemon",
+            Self::Tray => "tray",
         }
     }
 
@@ -30,6 +34,8 @@ impl ServiceRole {
         match self {
             Self::Recv => "AudioBridge Encrypted Audio Receiver (AB01)",
             Self::Send => "AudioBridge Encrypted Audio Sender (AB01)",
+            Self::Daemon => "AudioBridge Multi-Device Pool Daemon (AB01)",
+            Self::Tray => "AudioBridge Desktop System Tray",
         }
     }
 
@@ -37,6 +43,8 @@ impl ServiceRole {
         match self {
             Self::Recv => "com.audiobridge.recv",
             Self::Send => "com.audiobridge.send",
+            Self::Daemon => "com.audiobridge.daemon",
+            Self::Tray => "com.audiobridge.tray",
         }
     }
 }
@@ -133,20 +141,41 @@ pub fn render_systemd_unit(
         .unwrap_or("%h/.config/audiobridge");
     validate_systemd_path(config_dir, "config_dir")?;
 
+    let (after_line, exec_start, extra_service, wanted_by) = match role {
+        ServiceRole::Recv | ServiceRole::Send => (
+            "After=pipewire.service pipewire-pulse.service network-online.target",
+            format!("{bin_path} {} --config {config_path}", role.as_subcommand()),
+            String::new(),
+            "default.target",
+        ),
+        ServiceRole::Daemon => (
+            "After=pipewire.service pipewire-pulse.service network-online.target",
+            format!("{bin_path} daemon --config {config_path}"),
+            "RuntimeDirectory=audiobridge\nRuntimeDirectoryMode=0700\n".to_string(),
+            "default.target",
+        ),
+        ServiceRole::Tray => (
+            "After=graphical-session.target pipewire.service pipewire-pulse.service",
+            format!("{bin_path} --config {config_path}"),
+            String::new(),
+            "graphical-session.target",
+        ),
+    };
+
     Ok(format!(
         "[Unit]\n\
 Description={desc}\n\
 Documentation=https://github.com/khoing0810/audiobridge\n\
-After=pipewire.service pipewire-pulse.service network-online.target\n\
+{after_line}\n\
 Wants=pipewire.service\n\
 \n\
 [Service]\n\
 Type=simple\n\
-ExecStart={bin_path} {subcmd} --config {config_path}\n\
+ExecStart={exec_start}\n\
 Restart=on-failure\n\
 RestartSec=3\n\
 UMask=0077\n\
-\n\
+{extra_service}\n\
 # Hardening (zero sudo, user-space sandboxing)\n\
 NoNewPrivileges=yes\n\
 PrivateTmp=yes\n\
@@ -165,9 +194,8 @@ MemoryDenyWriteExecute=yes\n\
 SystemCallArchitectures=native\n\
 \n\
 [Install]\n\
-WantedBy=default.target\n",
+WantedBy={wanted_by}\n",
         desc = role.description(),
-        subcmd = role.as_subcommand(),
     ))
 }
 
@@ -183,6 +211,22 @@ pub fn render_launchd_plist(
     let effective_label = label.unwrap_or_else(|| role.default_launchd_label());
     validate_launchd_label(effective_label)?;
 
+    let program_args = if role == ServiceRole::Tray {
+        format!(
+            "        <string>{bin_path}</string>\n\
+        <string>--config</string>\n\
+        <string>{config_path}</string>"
+        )
+    } else {
+        format!(
+            "        <string>{bin_path}</string>\n\
+        <string>{subcmd}</string>\n\
+        <string>--config</string>\n\
+        <string>{config_path}</string>",
+            subcmd = role.as_subcommand()
+        )
+    };
+
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -192,10 +236,7 @@ pub fn render_launchd_plist(
     <string>{effective_label}</string>\n\
     <key>ProgramArguments</key>\n\
     <array>\n\
-        <string>{bin_path}</string>\n\
-        <string>{subcmd}</string>\n\
-        <string>--config</string>\n\
-        <string>{config_path}</string>\n\
+{program_args}\n\
     </array>\n\
     <key>RunAtLoad</key>\n\
     <true/>\n\
@@ -210,7 +251,6 @@ pub fn render_launchd_plist(
     <integer>63</integer>\n\
 </dict>\n\
 </plist>\n",
-        subcmd = role.as_subcommand(),
     ))
 }
 
@@ -281,6 +321,31 @@ mod tests {
         assert!(unit.contains(
             "ExecStart=%h/.local/bin/audiobridge recv --config %h/.config/audiobridge/receiver.toml"
         ));
+    }
+
+    #[test]
+    fn systemd_unit_supports_daemon_and_tray_roles() {
+        let daemon = render_systemd_unit(
+            ServiceRole::Daemon,
+            "%h/.local/bin/audiobridge",
+            "%h/.config/audiobridge/pool.toml",
+        )
+        .expect("render daemon unit");
+        assert!(daemon.contains(
+            "ExecStart=%h/.local/bin/audiobridge daemon --config %h/.config/audiobridge/pool.toml"
+        ));
+        assert!(daemon.contains("RuntimeDirectory=audiobridge"));
+
+        let tray = render_systemd_unit(
+            ServiceRole::Tray,
+            "%h/.local/bin/audiobridge-tray",
+            "%h/.config/audiobridge/pool.toml",
+        )
+        .expect("render tray unit");
+        assert!(tray.contains(
+            "ExecStart=%h/.local/bin/audiobridge-tray --config %h/.config/audiobridge/pool.toml"
+        ));
+        assert!(tray.contains("WantedBy=graphical-session.target"));
     }
 
     #[test]

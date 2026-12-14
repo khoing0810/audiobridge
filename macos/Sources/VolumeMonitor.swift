@@ -3,16 +3,18 @@ import CoreAudio
 import AudioToolbox
 import os
 
+/// Observes the macOS default output device's volume and mute state and forwards
+/// scalar perceptual gain and mute updates directly to Rust (`ab_sender_set_gain` / `ab_sender_set_muted`).
 public final class VolumeMonitor: @unchecked Sendable {
     public struct State: Sendable, Equatable {
         public var volume: Float = 1.0
         public var isMuted: Bool = false
         public var deviceName: String = "Default Output"
 
-        public init(volume: Float = 1.0, isMuted: Bool = false, deviceName: String = "Default Output") {
-            self.volume = volume
-            self.isMuted = isMuted
-            self.deviceName = deviceName
+        public var perceptualGain: Float {
+            guard !isMuted else { return 0.0 }
+            let clamped = min(max(volume, 0.0), 1.0)
+            return clamped * clamped
         }
     }
 
@@ -54,17 +56,6 @@ public final class VolumeMonitor: @unchecked Sendable {
         }
     }
 
-    /// Real-time safe gain value (quadratic perceptual curve, 0 when muted).
-    public var effectiveGain: Float {
-        stateLock.withLock { st in
-            AudioDSP.perceptualGain(volume: st.volume, muted: st.isMuted)
-        }
-    }
-
-    public var isMuted: Bool {
-        stateLock.withLock { $0.isMuted }
-    }
-
     public var currentState: State {
         stateLock.withLock { $0 }
     }
@@ -90,23 +81,9 @@ public final class VolumeMonitor: @unchecked Sendable {
     private func attachToCurrentDefaultDevice() {
         detachFromCurrentDevice()
 
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            0,
-            nil,
-            &size,
-            &deviceID
-        )
-        guard status == noErr, deviceID != kAudioObjectUnknown else {
-            AudioBridgeLogger.shared.log("VolumeMonitor: failed to get default output device (status=\(status))")
+        let deviceID = CoreAudioDevices.defaultOutputDeviceID()
+        guard deviceID != kAudioObjectUnknown else {
+            AudioBridgeLogger.shared.log("VolumeMonitor: no default output device available")
             return
         }
 

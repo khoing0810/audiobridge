@@ -1,10 +1,12 @@
-//! `AB01` cryptography: PSK key management, HKDF-SHA256 per-session subkeys,
-//! ChaCha20-Poly1305 AEAD sealing/opening, 64-packet anti-replay window,
+//! `AB01` cryptography: PSK key management, HKDF-SHA256 per-session subkeys
+//! (pairwise and optional domain-separated shared pool keys), zero-allocation
+//! ChaCha20-Poly1305 `AeadInPlace` sealing/opening, 64-packet anti-replay window,
 //! and rate-limited LRU session cache.
 
 use crate::dsp::sanitize_f32_bytes_le;
 use crate::protocol::{
-    Ab01Header, PacketType, ProtocolError, SampleFormat, HEADER_BYTES, TAG_BYTES,
+    encode_sink_list, Ab01Header, PacketType, ProtocolError, SampleFormat, SinkDescriptor,
+    DEFAULT_SINK_SLOT, HEADER_BYTES, MAX_PACKET_BYTES, MAX_PAYLOAD_BYTES, TAG_BYTES,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -37,8 +39,14 @@ pub const SESSION_KEY_BYTES: usize = 32;
 /// ChaCha20-Poly1305 nonce length in bytes (96 bits).
 pub const NONCE_BYTES: usize = 12;
 
-/// Domain-separated HKDF-SHA256 `info` label (exact 31 ASCII bytes).
+/// Pairwise domain-separated HKDF-SHA256 `info` label (exact 31 ASCII bytes).
 pub const HKDF_INFO: &[u8] = b"audiobridge-ab01-session-key-v1";
+
+/// Shared pool key HKDF-SHA256 `info` prefix (`b"audiobridge-ab01-pool-v1:" || pool_domain`).
+pub const HKDF_POOL_INFO_PREFIX: &[u8] = b"audiobridge-ab01-pool-v1:";
+
+/// Maximum allowed length for a shared pool domain identifier.
+pub const MAX_POOL_DOMAIN_LEN: usize = 32;
 
 /// Default receiver maximum allowed UTC clock skew in seconds (±30 s).
 pub const DEFAULT_MAX_CLOCK_SKEW_SEC: u64 = 30;
@@ -66,6 +74,9 @@ pub enum CryptoError {
 
     #[error("invalid PSK length: expected {expected} bytes, got {actual}")]
     InvalidKeyLength { expected: usize, actual: usize },
+
+    #[error("invalid pool domain {0:?} (allowed: ^[A-Za-z0-9._-]{{1,32}}$)")]
+    InvalidPoolDomain(String),
 
     #[error("key file I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -104,6 +115,20 @@ pub enum CryptoError {
 
     #[error("payload length mismatch: expected {expected} bytes, got {actual} bytes")]
     PayloadSizeMismatch { expected: usize, actual: usize },
+}
+
+/// Validates a shared pool domain identifier against `^[A-Za-z0-9._-]{1,32}$`.
+pub fn validate_pool_domain(domain: &str) -> Result<(), CryptoError> {
+    if domain.is_empty() || domain.len() > MAX_POOL_DOMAIN_LEN {
+        return Err(CryptoError::InvalidPoolDomain(domain.to_string()));
+    }
+    let valid = domain
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid {
+        return Err(CryptoError::InvalidPoolDomain(domain.to_string()));
+    }
+    Ok(())
 }
 
 /// 256-bit Pre-Shared Key with automatic zeroization on drop and redacted `Debug`.
@@ -279,13 +304,44 @@ impl SessionKey {
     }
 }
 
-/// Derives a 32-byte per-session subkey via `HKDF-SHA256(salt = session_id, IKM = psk, info = "audiobridge-ab01-session-key-v1")`.
+/// Derives a 32-byte per-session subkey via pairwise
+/// `HKDF-SHA256(salt = session_id, IKM = psk, info = "audiobridge-ab01-session-key-v1")`.
 pub fn derive_session_key(psk: &Psk, session_id: &[u8; SESSION_ID_BYTES]) -> SessionKey {
     let hk = Hkdf::<Sha256>::new(Some(session_id), psk.as_bytes());
     let mut okm = [0u8; SESSION_KEY_BYTES];
     hk.expand(HKDF_INFO, &mut okm)
         .expect("32-byte HKDF-SHA256 output is always valid");
     SessionKey(okm)
+}
+
+/// Derives a 32-byte per-session subkey with optional shared pool domain separation.
+///
+/// - When `pool_domain` is `None`, uses pairwise `HKDF_INFO` (`"audiobridge-ab01-session-key-v1"`).
+/// - When `pool_domain` is `Some(domain)`, validates `domain` against `^[A-Za-z0-9._-]{1,32}$`
+///   and uses `b"audiobridge-ab01-pool-v1:" || domain.as_bytes()` with zero heap allocations.
+pub fn derive_session_key_with_domain(
+    psk: &Psk,
+    session_id: &[u8; SESSION_ID_BYTES],
+    pool_domain: Option<&str>,
+) -> Result<SessionKey, CryptoError> {
+    match pool_domain {
+        None => Ok(derive_session_key(psk, session_id)),
+        Some(domain) => {
+            validate_pool_domain(domain)?;
+            let prefix_len = HKDF_POOL_INFO_PREFIX.len();
+            let domain_bytes = domain.as_bytes();
+            let total_len = prefix_len + domain_bytes.len();
+            let mut info_buf = [0u8; 64]; // 25 + 32 = 57 <= 64
+            info_buf[..prefix_len].copy_from_slice(HKDF_POOL_INFO_PREFIX);
+            info_buf[prefix_len..total_len].copy_from_slice(domain_bytes);
+
+            let hk = Hkdf::<Sha256>::new(Some(session_id), psk.as_bytes());
+            let mut okm = [0u8; SESSION_KEY_BYTES];
+            hk.expand(&info_buf[..total_len], &mut okm)
+                .expect("32-byte HKDF-SHA256 output is always valid");
+            Ok(SessionKey(okm))
+        }
+    }
 }
 
 /// Constructs the 12-byte ChaCha20-Poly1305 nonce: `[0, 0, 0, 0] || sequence.to_le_bytes()`.
@@ -313,14 +369,21 @@ impl fmt::Debug for Ab01Sender {
 }
 
 impl Ab01Sender {
-    /// Creates a new sender with a fresh 128-bit CSPRNG `session_id` and `sequence = 1`.
+    /// Creates a new pairwise sender with a fresh 128-bit CSPRNG `session_id` and `sequence = 1`.
     pub fn new(psk: &Psk) -> Self {
         let mut session_id = [0u8; SESSION_ID_BYTES];
         OsRng.fill_bytes(&mut session_id);
         Self::with_session_id(psk, session_id)
     }
 
-    /// Creates a deterministic sender with a caller-supplied `session_id` (primarily for golden tests).
+    /// Creates a new sender with a fresh CSPRNG `session_id` and optional shared pool domain separation.
+    pub fn new_with_domain(psk: &Psk, pool_domain: Option<&str>) -> Result<Self, CryptoError> {
+        let mut session_id = [0u8; SESSION_ID_BYTES];
+        OsRng.fill_bytes(&mut session_id);
+        Self::with_session_id_and_domain(psk, session_id, 1, pool_domain)
+    }
+
+    /// Creates a deterministic pairwise sender with a caller-supplied `session_id` (primarily for golden tests).
     pub fn with_session_id(psk: &Psk, session_id: [u8; SESSION_ID_BYTES]) -> Self {
         let session_key = derive_session_key(psk, &session_id);
         Self {
@@ -330,17 +393,27 @@ impl Ab01Sender {
         }
     }
 
-    /// Creates a sender with an explicit `session_id` and starting `next_sequence` (`>= 1`).
+    /// Creates a pairwise sender with an explicit `session_id` and starting `next_sequence` (`>= 1`).
     /// Setting `next_sequence == u64::MAX` produces an immediately exhausted sender for testing.
     pub fn with_session_id_and_sequence(
         psk: &Psk,
         session_id: [u8; SESSION_ID_BYTES],
         next_sequence: u64,
     ) -> Result<Self, CryptoError> {
+        Self::with_session_id_and_domain(psk, session_id, next_sequence, None)
+    }
+
+    /// Creates a sender with explicit `session_id`, starting `next_sequence`, and optional shared pool domain.
+    pub fn with_session_id_and_domain(
+        psk: &Psk,
+        session_id: [u8; SESSION_ID_BYTES],
+        next_sequence: u64,
+        pool_domain: Option<&str>,
+    ) -> Result<Self, CryptoError> {
         if next_sequence == 0 {
             return Err(CryptoError::Protocol(ProtocolError::ZeroSequence));
         }
-        let session_key = derive_session_key(psk, &session_id);
+        let session_key = derive_session_key_with_domain(psk, &session_id, pool_domain)?;
         Ok(Self {
             session_id,
             session_key,
@@ -363,7 +436,69 @@ impl Ab01Sender {
         self.next_sequence
     }
 
-    /// Seals an `AB01` packet into `out` (reusing `out`'s capacity to avoid hot-path allocations).
+    /// Zero-allocation hot path: seals an `AB01` packet directly into a fixed `[u8; MAX_PACKET_BYTES]`
+    /// buffer using `ChaCha20Poly1305::encrypt_in_place_detached`, returning `(header, packet_len)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_into_array(
+        &mut self,
+        packet_type: PacketType,
+        sample_format: SampleFormat,
+        channels: u8,
+        sample_rate: u32,
+        frame_count: u16,
+        flags: u8,
+        sink_slot: u8,
+        timestamp_sec: u64,
+        payload: &[u8],
+        out: &mut [u8; MAX_PACKET_BYTES],
+    ) -> Result<(Ab01Header, usize), CryptoError> {
+        if self.next_sequence == u64::MAX {
+            return Err(CryptoError::SequenceExhausted);
+        }
+
+        let header = Ab01Header {
+            packet_type,
+            sample_format,
+            channels,
+            sample_rate,
+            frame_count,
+            flags,
+            sink_slot,
+            session_id: self.session_id,
+            sequence: self.next_sequence,
+            timestamp_sec,
+        };
+
+        let expected = header.validate()?;
+        if payload.len() != expected {
+            return Err(CryptoError::PayloadSizeMismatch {
+                expected,
+                actual: payload.len(),
+            });
+        }
+
+        let header_bytes = header.encode()?;
+        let nonce_bytes = build_nonce(header.sequence);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let cipher = ChaCha20Poly1305::new(self.session_key.as_bytes().into());
+
+        let payload_end = HEADER_BYTES + payload.len();
+        let total_len = payload_end + TAG_BYTES;
+
+        out[..HEADER_BYTES].copy_from_slice(&header_bytes);
+        out[HEADER_BYTES..payload_end].copy_from_slice(payload);
+
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, &header_bytes, &mut out[HEADER_BYTES..payload_end])
+            .map_err(|_| CryptoError::EncryptionFailed)?;
+        out[payload_end..total_len].copy_from_slice(tag.as_slice());
+
+        self.next_sequence += 1;
+        Ok((header, total_len))
+    }
+
+    /// Seals an `AB01` packet directly into `out` via `encrypt_in_place_detached`
+    /// (zero intermediate heap allocations; reuses `out`'s existing capacity).
     ///
     /// Fails closed before `u64::MAX` (`CryptoError::SequenceExhausted`).
     #[allow(clippy::too_many_arguments)]
@@ -374,7 +509,8 @@ impl Ab01Sender {
         channels: u8,
         sample_rate: u32,
         frame_count: u16,
-        flags: u16,
+        flags: u8,
+        sink_slot: u8,
         timestamp_sec: u64,
         payload: &[u8],
         out: &mut Vec<u8>,
@@ -390,6 +526,7 @@ impl Ab01Sender {
             sample_rate,
             frame_count,
             flags,
+            sink_slot,
             session_id: self.session_id,
             sequence: self.next_sequence,
             timestamp_sec,
@@ -422,13 +559,43 @@ impl Ab01Sender {
         Ok(header)
     }
 
+    /// Convenience wrapper that seals an `Audio` packet into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_audio_packet(
+        &mut self,
+        sample_format: SampleFormat,
+        channels: u8,
+        sample_rate: u32,
+        frame_count: u16,
+        flags: u8,
+        sink_slot: u8,
+        timestamp_sec: u64,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Ab01Header, CryptoError> {
+        self.seal_packet(
+            PacketType::Audio,
+            sample_format,
+            channels,
+            sample_rate,
+            frame_count,
+            flags,
+            sink_slot,
+            timestamp_sec,
+            payload,
+            out,
+        )
+    }
+
     /// Convenience wrapper that seals a 0-frame `Keepalive` packet into `out`.
+    #[allow(clippy::too_many_arguments)]
     pub fn seal_keepalive(
         &mut self,
         sample_format: SampleFormat,
         channels: u8,
         sample_rate: u32,
-        flags: u16,
+        flags: u8,
+        sink_slot: u8,
         timestamp_sec: u64,
         out: &mut Vec<u8>,
     ) -> Result<Ab01Header, CryptoError> {
@@ -439,6 +606,108 @@ impl Ab01Sender {
             sample_rate,
             0,
             flags,
+            sink_slot,
+            timestamp_sec,
+            &[],
+            out,
+        )
+    }
+
+    /// Seals an authenticated control packet (`ListSinksReq`, `SinkListResp`, `PingReq`, `PongResp`).
+    pub fn seal_control_packet(
+        &mut self,
+        packet_type: PacketType,
+        flags: u8,
+        sink_slot: u8,
+        timestamp_sec: u64,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Ab01Header, CryptoError> {
+        if !packet_type.is_control() {
+            return Err(CryptoError::Protocol(ProtocolError::InvalidPacketType(
+                packet_type as u8,
+            )));
+        }
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(CryptoError::Protocol(ProtocolError::PayloadTooLarge {
+                payload_bytes: payload.len(),
+                max: MAX_PAYLOAD_BYTES,
+            }));
+        }
+        self.seal_packet(
+            packet_type,
+            SampleFormat::Control,
+            0,
+            0,
+            payload.len() as u16,
+            flags,
+            sink_slot,
+            timestamp_sec,
+            payload,
+            out,
+        )
+    }
+
+    /// Seals an authenticated `ListSinksReq (4)` packet (64 wire bytes).
+    pub fn seal_list_sinks_req(
+        &mut self,
+        timestamp_sec: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<Ab01Header, CryptoError> {
+        self.seal_control_packet(
+            PacketType::ListSinksReq,
+            0,
+            DEFAULT_SINK_SLOT,
+            timestamp_sec,
+            &[],
+            out,
+        )
+    }
+
+    /// Encodes and seals an authenticated `SinkListResp (5)` packet containing the JSON sink list.
+    pub fn seal_sink_list_resp(
+        &mut self,
+        sinks: &[SinkDescriptor],
+        timestamp_sec: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<Ab01Header, CryptoError> {
+        let json_payload = encode_sink_list(sinks)?;
+        self.seal_control_packet(
+            PacketType::SinkListResp,
+            0,
+            DEFAULT_SINK_SLOT,
+            timestamp_sec,
+            &json_payload,
+            out,
+        )
+    }
+
+    /// Seals an authenticated `PingReq (6)` packet (64 wire bytes).
+    pub fn seal_ping_req(
+        &mut self,
+        timestamp_sec: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<Ab01Header, CryptoError> {
+        self.seal_control_packet(
+            PacketType::PingReq,
+            0,
+            DEFAULT_SINK_SLOT,
+            timestamp_sec,
+            &[],
+            out,
+        )
+    }
+
+    /// Seals an authenticated `PongResp (7)` packet (64 wire bytes).
+    pub fn seal_pong_resp(
+        &mut self,
+        timestamp_sec: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<Ab01Header, CryptoError> {
+        self.seal_control_packet(
+            PacketType::PongResp,
+            0,
+            DEFAULT_SINK_SLOT,
             timestamp_sec,
             &[],
             out,
@@ -550,13 +819,14 @@ impl HkdfRateLimiter {
 }
 
 /// Configuration knobs for [`Ab01Receiver`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceiverConfig {
     pub max_clock_skew_sec: u64,
     pub max_sessions: usize,
     pub hkdf_rate_limit_per_sec: u32,
     pub hkdf_burst: u32,
     pub allowed_peer_ip: Option<IpAddr>,
+    pub pool_domain: Option<String>,
 }
 
 impl Default for ReceiverConfig {
@@ -567,6 +837,7 @@ impl Default for ReceiverConfig {
             hkdf_rate_limit_per_sec: DEFAULT_HKDF_RATE_LIMIT_PER_SEC,
             hkdf_burst: DEFAULT_HKDF_BURST,
             allowed_peer_ip: None,
+            pool_domain: None,
         }
     }
 }
@@ -577,7 +848,7 @@ struct SessionEntry {
     replay: AntiReplayWindow,
 }
 
-/// Fail-closed `AB01` AEAD receiver implementing the exact verification order from `docs/PROTOCOL.md §3.4`.
+/// Fail-closed `AB01` AEAD receiver implementing the exact verification order from `docs/PROTOCOL.md §3.5`.
 pub struct Ab01Receiver {
     psk: Psk,
     config: ReceiverConfig,
@@ -609,6 +880,14 @@ impl Ab01Receiver {
         }
     }
 
+    /// Creates a new [`Ab01Receiver`], eagerly validating `config.pool_domain` if set.
+    pub fn try_new(psk: Psk, config: ReceiverConfig) -> Result<Self, CryptoError> {
+        if let Some(ref domain) = config.pool_domain {
+            validate_pool_domain(domain)?;
+        }
+        Ok(Self::new(psk, config))
+    }
+
     /// Returns the number of authenticated sessions currently in the LRU cache.
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
@@ -619,16 +898,17 @@ impl Ab01Receiver {
         self.sessions.iter().any(|s| &s.session_id == session_id)
     }
 
-    /// Verifies and decrypts an `AB01` wire packet into `out_payload`.
+    /// Verifies and decrypts an `AB01` wire packet directly into `out_payload` using
+    /// `ChaCha20Poly1305::decrypt_in_place_detached` (zero intermediate heap allocations).
     ///
-    /// Enforces the exact fail-closed order from `docs/PROTOCOL.md §3.4`:
+    /// Enforces the exact fail-closed order from `docs/PROTOCOL.md §3.5`:
     /// 1. Framing (`64..=1232`) + strict 48-byte header + exact payload length match
     /// 2. Optional peer IP allowlist
     /// 3. Timestamp freshness (`abs_diff(now_unix_sec, header.timestamp_sec) <= max_clock_skew_sec`)
     /// 4. Cached session non-mutating anti-replay pre-check OR rate-limited HKDF derivation (without cache eviction)
     /// 5. ChaCha20-Poly1305 AEAD verification (`aad = header[0..48]`, `nonce = [0;4] || seq_le`)
-    /// 6. ONLY on AEAD success: insert/promote in LRU cache, commit sequence to replay window,
-    ///    and apply `FLAG_MUTED` zeroing / `F32Le` NaN+Inf+subnormal sanitization.
+    /// 6. ONLY on AEAD success: insert/promote in LRU cache, commit sequence to replay window
+    /// 7. For audio packets (`!header.packet_type.is_control()`): apply `FLAG_MUTED` zeroing / `F32Le` sanitization.
     pub fn open_packet(
         &mut self,
         packet: &[u8],
@@ -678,7 +958,11 @@ impl Ab01Receiver {
                 if !self.hkdf_limiter.allow(now_monotonic_ms) {
                     return Err(CryptoError::HkdfRateLimited);
                 }
-                Some(derive_session_key(&self.psk, &header.session_id))
+                Some(derive_session_key_with_domain(
+                    &self.psk,
+                    &header.session_id,
+                    self.config.pool_domain.as_deref(),
+                )?)
             }
         };
 
@@ -688,7 +972,7 @@ impl Ab01Receiver {
             _ => unreachable!(),
         };
 
-        // 5. ChaCha20-Poly1305 AEAD open
+        // 5. ChaCha20-Poly1305 AEAD open (zero-alloc in-place into caller's out_payload)
         let aad = &packet[..HEADER_BYTES];
         let ciphertext_end = packet.len() - TAG_BYTES;
         let ciphertext = &packet[HEADER_BYTES..ciphertext_end];
@@ -737,11 +1021,13 @@ impl Ab01Receiver {
             }
         }
 
-        // 7. Post-AEAD acoustic safety: mute zeroing & F32LE sanitization
-        if header.is_muted() {
-            out_payload.fill(0);
-        } else if header.sample_format == SampleFormat::F32Le {
-            sanitize_f32_bytes_le(out_payload);
+        // 7. Post-AEAD acoustic safety for audio packets only (control payloads are untouched)
+        if !header.packet_type.is_control() {
+            if header.is_muted() {
+                out_payload.fill(0);
+            } else if header.sample_format == SampleFormat::F32Le {
+                sanitize_f32_bytes_le(out_payload);
+            }
         }
 
         Ok(header)
@@ -751,6 +1037,7 @@ impl Ab01Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::decode_sink_list;
 
     #[test]
     fn psk_debug_is_redacted() {
@@ -778,5 +1065,77 @@ mod tests {
         // Still 10 because check() did not mutate state!
         assert_eq!(w.highest_seq(), 10);
         assert!(w.check(9).is_ok());
+    }
+
+    #[test]
+    fn pool_domain_separation_isolates_keys() {
+        let psk = Psk::generate();
+        let sid = [0x42u8; 16];
+        let k_pair = derive_session_key_with_domain(&psk, &sid, None).unwrap();
+        let k_pool_a = derive_session_key_with_domain(&psk, &sid, Some("studio-a")).unwrap();
+        let k_pool_b = derive_session_key_with_domain(&psk, &sid, Some("studio-b")).unwrap();
+        assert_ne!(k_pair, k_pool_a);
+        assert_ne!(k_pool_a, k_pool_b);
+        assert!(derive_session_key_with_domain(&psk, &sid, Some("")).is_err());
+        assert!(derive_session_key_with_domain(&psk, &sid, Some("bad domain!")).is_err());
+    }
+
+    #[test]
+    fn control_packets_and_seal_into_array_roundtrip() {
+        let psk = Psk::generate();
+        let mut sender = Ab01Sender::new_with_domain(&psk, Some("home-pool")).unwrap();
+        let mut receiver = Ab01Receiver::try_new(
+            psk,
+            ReceiverConfig {
+                pool_domain: Some("home-pool".to_string()),
+                ..ReceiverConfig::default()
+            },
+        )
+        .unwrap();
+
+        let sinks = vec![SinkDescriptor {
+            slot: 1,
+            name: "Desk Speakers".to_string(),
+            rate: 48_000,
+            default: true,
+        }];
+        let mut pkt = Vec::new();
+        let hdr = sender
+            .seal_sink_list_resp(&sinks, 1_765_680_000, &mut pkt)
+            .unwrap();
+        assert_eq!(hdr.packet_type, PacketType::SinkListResp);
+
+        let mut opened = Vec::new();
+        let rx_hdr = receiver
+            .open_packet(&pkt, None, 1_765_680_000, 1_000, &mut opened)
+            .unwrap();
+        assert_eq!(rx_hdr.packet_type, PacketType::SinkListResp);
+        assert_eq!(decode_sink_list(&opened).unwrap(), sinks);
+
+        // Zero-alloc fixed array seal
+        let mut arr = [0u8; MAX_PACKET_BYTES];
+        let payload = [0x12u8; 16];
+        let (arr_hdr, arr_len) = sender
+            .seal_into_array(
+                PacketType::Audio,
+                SampleFormat::S16Le,
+                2,
+                48_000,
+                4,
+                0,
+                3,
+                1_765_680_001,
+                &payload,
+                &mut arr,
+            )
+            .unwrap();
+        assert_eq!(arr_len, HEADER_BYTES + 16 + TAG_BYTES);
+        assert_eq!(arr_hdr.sink_slot, 3);
+
+        let rx_arr_hdr = receiver
+            .open_packet(&arr[..arr_len], None, 1_765_680_001, 1_010, &mut opened)
+            .unwrap();
+        assert_eq!(rx_arr_hdr.sink_slot, 3);
+        assert_eq!(opened, payload);
     }
 }

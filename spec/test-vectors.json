@@ -6,8 +6,8 @@
       "expected_opened_pcm_hex": "0000e80318fc004000c0ff7f00802a00",
       "flags": 0,
       "frame_count": 4,
-      "header_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000",
-      "name": "ab01_audio_s16le_48k_2ch_4frames",
+      "header_hex": "414230310101010280bb000004000002a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000",
+      "name": "ab01_audio_s16le_48k_2ch_4frames_slot2",
       "nonce_hex": "000000000100000000000000",
       "packet_type": 1,
       "plaintext_pcm_hex": "0000e80318fc004000c0ff7f00802a00",
@@ -15,9 +15,10 @@
       "sample_rate": 48000,
       "sequence": 1,
       "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
-      "tag_hex": "baf19e1bba94d1b977647a3a25d43444",
+      "sink_slot": 2,
+      "tag_hex": "a2b5a7122f368f4e44e36d264de67b0a",
       "timestamp_sec": 1765680000,
-      "wire_packet_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+      "wire_packet_hex": "414230310101010280bb000004000002a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1da2b5a7122f368f4e44e36d264de67b0a"
     },
     {
       "channels": 2,
@@ -34,6 +35,7 @@
       "sample_rate": 48000,
       "sequence": 42,
       "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "sink_slot": 0,
       "tag_hex": "0d7a315c0a1bd8d6733e057ac1b3bfaf",
       "timestamp_sec": 1765680005,
       "wire_packet_hex": "414230310102020280bb000002000100a0a1a2a3a4a5a6a7a8a9aaabacadaeaf2a0000000000000085233e6900000000184beece8a44b7eee39bd36f6960f7360d7a315c0a1bd8d6733e057ac1b3bfaf"
@@ -53,13 +55,58 @@
       "sample_rate": 48000,
       "sequence": 100,
       "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "sink_slot": 0,
       "tag_hex": "2f399d5ed247773523e47033d80b978f",
       "timestamp_sec": 1765680010,
       "wire_packet_hex": "414230310103010280bb000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf64000000000000008a233e69000000002f399d5ed247773523e47033d80b978f"
+    },
+    {
+      "channels": 0,
+      "ciphertext_hex": "",
+      "expected_opened_pcm_hex": "",
+      "flags": 0,
+      "frame_count": 0,
+      "header_hex": "41423031010400000000000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf65000000000000008b233e6900000000",
+      "name": "ab01_control_list_sinks_req",
+      "nonce_hex": "000000006500000000000000",
+      "packet_type": 4,
+      "plaintext_pcm_hex": "",
+      "sample_format": 0,
+      "sample_rate": 0,
+      "sequence": 101,
+      "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "sink_slot": 0,
+      "tag_hex": "1fdf5f09edbbfeebbc2b905e265a1605",
+      "timestamp_sec": 1765680011,
+      "wire_packet_hex": "41423031010400000000000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf65000000000000008b233e69000000001fdf5f09edbbfeebbc2b905e265a1605"
+    },
+    {
+      "channels": 0,
+      "ciphertext_hex": "2ef3d202e5206473ad6cda5764e34b461b02026e3b15ee52b08a6094305a9b84711f7b8994984a9d4588e04a012ccea656854cb5c78332f888f243f6c90839be990a94b22b02acba2bfe8ef873a6d102018e68994ccf2c95448565770563e942e8121e37aa0cb6c5a92bf19bd331334c5d7cf7fdf3a6b861aa41426038",
+      "expected_opened_pcm_hex": "5b7b22736c6f74223a312c226e616d65223a224465736b20537065616b657273222c2272617465223a34383030302c2264656661756c74223a747275657d2c7b22736c6f74223a322c226e616d65223a2248444d49204d6f6e69746f72222c2272617465223a34383030302c2264656661756c74223a66616c73657d5d",
+      "flags": 0,
+      "frame_count": 125,
+      "header_hex": "4142303101050000000000007d000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf66000000000000008c233e6900000000",
+      "name": "ab01_control_sink_list_resp",
+      "nonce_hex": "000000006600000000000000",
+      "packet_type": 5,
+      "plaintext_json_utf8": "[{\"slot\":1,\"name\":\"Desk Speakers\",\"rate\":48000,\"default\":true},{\"slot\":2,\"name\":\"HDMI Monitor\",\"rate\":48000,\"default\":false}]",
+      "plaintext_pcm_hex": "5b7b22736c6f74223a312c226e616d65223a224465736b20537065616b657273222c2272617465223a34383030302c2264656661756c74223a747275657d2c7b22736c6f74223a322c226e616d65223a2248444d49204d6f6e69746f72222c2272617465223a34383030302c2264656661756c74223a66616c73657d5d",
+      "sample_format": 0,
+      "sample_rate": 0,
+      "sequence": 102,
+      "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "sink_slot": 0,
+      "tag_hex": "4b6505b1a6e42ed67dd12c4b1bfa1c5a",
+      "timestamp_sec": 1765680012,
+      "wire_packet_hex": "4142303101050000000000007d000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf66000000000000008c233e69000000002ef3d202e5206473ad6cda5764e34b461b02026e3b15ee52b08a6094305a9b84711f7b8994984a9d4588e04a012ccea656854cb5c78332f888f243f6c90839be990a94b22b02acba2bfe8ef873a6d102018e68994ccf2c95448565770563e942e8121e37aa0cb6c5a92bf19bd331334c5d7cf7fdf3a6b861aa414260384b6505b1a6e42ed67dd12c4b1bfa1c5a"
     }
   ],
   "hkdf_info_ascii": "audiobridge-ab01-session-key-v1",
+  "hkdf_pool_info_prefix_ascii": "audiobridge-ab01-pool-v1:",
   "key_material": {
+    "pool_domain": "home-studio",
+    "pool_session_key_hex": "e8a3e3fb21f2d96dd52c6888ffe9953cd9feee42f36273e6fdaf2f994e846377",
     "psk_base64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
     "psk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
     "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
@@ -70,34 +117,40 @@
       "expected_failure": "authentication_failed",
       "name": "flipped_aad_timestamp_bit",
       "now_unix_sec": 1765680000,
-      "wire_packet_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000081233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+      "wire_packet_hex": "414230310101010280bb000004000002a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000081233e6900000000950ffe5715d24535916691a9b62d9b1da2b5a7122f368f4e44e36d264de67b0a"
+    },
+    {
+      "expected_failure": "authentication_failed",
+      "name": "flipped_aad_sink_slot_byte",
+      "now_unix_sec": 1765680000,
+      "wire_packet_hex": "414230310101010280bb000004000003a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1da2b5a7122f368f4e44e36d264de67b0a"
     },
     {
       "expected_failure": "authentication_failed",
       "name": "flipped_ciphertext_bit",
       "now_unix_sec": 1765680000,
-      "wire_packet_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000150ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+      "wire_packet_hex": "414230310101010280bb000004000002a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000150ffe5715d24535916691a9b62d9b1da2b5a7122f368f4e44e36d264de67b0a"
     },
     {
       "expected_failure": "authentication_failed",
       "name": "flipped_poly1305_tag_bit",
       "now_unix_sec": 1765680000,
-      "wire_packet_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43445"
+      "wire_packet_hex": "414230310101010280bb000004000002a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1da2b5a7122f368f4e44e36d264de67b0b"
     },
     {
       "expected_failure": "invalid_magic",
       "name": "invalid_magic",
       "now_unix_sec": 1765680000,
-      "wire_packet_hex": "414230320101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+      "wire_packet_hex": "414230320101010280bb000004000002a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1da2b5a7122f368f4e44e36d264de67b0a"
     },
     {
       "expected_failure": "reserved_flags_set",
       "name": "reserved_flag_bit_set",
       "now_unix_sec": 1765680000,
-      "wire_packet_hex": "414230310101010280bb000004000200a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+      "wire_packet_hex": "414230310101010280bb000004000202a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1da2b5a7122f368f4e44e36d264de67b0a"
     }
   ],
-  "spec_version": "1.0",
+  "spec_version": "2.0",
   "vban_vectors": [
     {
       "channels": 2,

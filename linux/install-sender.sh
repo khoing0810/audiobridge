@@ -12,6 +12,8 @@ BIND_IP=""
 PEER_IP=""
 PORT=""
 SINK="audiobridge-remote-sink"
+EXPOSE_SINKS_RAW=""
+CONTENTION_POLICY="mix"
 STREAM_NAME="AudioBridge"
 KEY_FILE=""
 AUDIOBRIDGE_BIN=""
@@ -27,16 +29,18 @@ Sound Settings to stream audio to your Mac without leaking audio to local PC spe
 Requires ZERO sudo. All configs and keys are written with mode 0600 (umask 077).
 
 Options:
-  --profile <profile>       Transport profile: lan | tailscale-e2e | tailscale-vban (required)
-  --peer-ip <ipv4>          Destination peer IPv4 address (required; must be 100.64.0.0/10 for Tailscale)
-  --bind-ip <ipv4>          Optional local source IPv4 address to bind (must be 100.64.0.0/10 for Tailscale)
-  --port <port>             Destination UDP port (default: 6981 for AB01 AEAD, 6980 for tailscale-vban)
-  --sink <name>             Capture source/virtual sink name (default: audiobridge-remote-sink)
-  --stream-name <name>      Stream name [A-Za-z0-9_-]{1,16} (default: AudioBridge)
-  --key-file <path>         Path to 0600 PSK file for lan/tailscale-e2e (default: ~/.config/audiobridge/peer.key)
-  --audiobridge-bin <path>  Path to audiobridge binary (default: auto-detect or ~/.local/bin/audiobridge)
-  --dry-run                 Validate inputs and print planned files without writing anything
-  -h, --help                Show this help message and exit
+  --profile <profile>           Transport profile: lan | tailscale-e2e | tailscale-vban (required)
+  --peer-ip <ipv4>              Destination peer IPv4 address (required; must be 100.64.0.0/10 for Tailscale)
+  --bind-ip <ipv4>              Optional local source IPv4 address to bind (must be 100.64.0.0/10 for Tailscale)
+  --port <port>                 Destination UDP port (default: 6981 for AB01 AEAD, 6980 for tailscale-vban)
+  --sink <name>                 Capture source/virtual sink name (default: audiobridge-remote-sink)
+  --expose-sinks <list>         Optional comma-separated local sink allowlist ('*', 'none', or sink names; default: none)
+  --contention-policy <policy>  Multi-sender policy: mix | reject-busy | last-sender-wins (default: mix)
+  --stream-name <name>          Stream name [A-Za-z0-9_-]{1,16} (default: AudioBridge)
+  --key-file <path>             Path to 0600 PSK file for lan/tailscale-e2e (default: ~/.config/audiobridge/peer.key)
+  --audiobridge-bin <path>      Path to audiobridge binary (default: auto-detect or ~/.local/bin/audiobridge)
+  --dry-run                     Validate inputs and print planned files without writing anything
+  -h, --help                    Show this help message and exit
 
 Examples:
   # Direct LAN (Linux -> macOS with mandatory AB01 AEAD encryption):
@@ -108,6 +112,50 @@ validate_sink() {
     fi
 }
 
+validate_expose_sinks() {
+    local raw="$1"
+    EXPOSE_SINKS_TOML="[]"
+    if [[ -z "$raw" || "$raw" == "none" ]]; then
+        return 0
+    fi
+    if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
+        die "Invalid --expose-sinks: newlines are forbidden"
+    fi
+    if [[ "$raw" == *, || "$raw" == ,* || "$raw" == *,,* ]]; then
+        die "Invalid --expose-sinks '${raw}': empty sink entry"
+    fi
+    local -a items=()
+    local item
+    IFS=',' read -r -a items <<< "$raw"
+    local formatted=""
+    for item in "${items[@]}"; do
+        if [[ "$item" != "*" ]]; then
+            if [[ -z "$item" || ${#item} -gt 256 ]]; then
+                die "Invalid --expose-sinks entry length (must be 1..256 chars)"
+            fi
+            if [[ ! "$item" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+                die "Invalid --expose-sinks entry '${item}': must be '*' or match ^[A-Za-z0-9._:-]+$"
+            fi
+            if [[ "$item" == *".."* ]]; then
+                die "Invalid --expose-sinks entry '${item}': path traversal '..' is forbidden"
+            fi
+        fi
+        if [[ -n "$formatted" ]]; then
+            formatted+=", "
+        fi
+        formatted+="\"${item}\""
+    done
+    EXPOSE_SINKS_TOML="[${formatted}]"
+}
+
+validate_contention_policy() {
+    local policy="$1"
+    case "$policy" in
+        mix|reject-busy|last-sender-wins) ;;
+        *) die "Invalid --contention-policy '${policy}': expected mix, reject-busy, or last-sender-wins" ;;
+    esac
+}
+
 validate_stream_name() {
     local n="$1"
     if [[ ! "$n" =~ ^[A-Za-z0-9_-]{1,16}$ ]]; then
@@ -157,9 +205,22 @@ EOF
     cat <<EOF
 stream_name = "${STREAM_NAME}"
 capture_source = "${SINK}.monitor"
+expose_sinks = ${EXPOSE_SINKS_TOML}
 sample_rate = 48000
 channels = 2
 frame_count = 256
+
+[advanced]
+frame_count = 256
+target_latency_ms = 25
+ring_capacity_frames = 4096
+drift_compensation = "auto"
+max_drift_ppm = 500
+max_clock_skew_sec = 30
+hkdf_rate_limit_per_sec = 8
+sink_switch_rate_limit_per_sec = 2
+contention_policy = "${CONTENTION_POLICY}"
+max_concurrent_senders = 4
 EOF
 }
 
@@ -188,6 +249,20 @@ while [[ $# -gt 0 ]]; do
         --sink)
             [[ $# -ge 2 ]] || die "--sink requires a value"
             SINK="$2"
+            shift 2
+            ;;
+        --expose-sinks)
+            [[ $# -ge 2 ]] || die "--expose-sinks requires a value"
+            if [[ -n "$EXPOSE_SINKS_RAW" && "$EXPOSE_SINKS_RAW" != "none" ]]; then
+                EXPOSE_SINKS_RAW="${EXPOSE_SINKS_RAW},$2"
+            else
+                EXPOSE_SINKS_RAW="$2"
+            fi
+            shift 2
+            ;;
+        --contention-policy)
+            [[ $# -ge 2 ]] || die "--contention-policy requires a value"
+            CONTENTION_POLICY="$2"
             shift 2
             ;;
         --stream-name)
@@ -250,8 +325,10 @@ if [[ -z "$PORT" ]]; then
 fi
 validate_port "$PORT" "--port"
 
-# Validate sink & stream name
+# Validate sink, exposed sinks, contention policy, & stream name
 validate_sink "$SINK"
+validate_expose_sinks "$EXPOSE_SINKS_RAW"
+validate_contention_policy "$CONTENTION_POLICY"
 validate_stream_name "$STREAM_NAME"
 
 CONFIG_DIR="${HOME}/.config/audiobridge"
@@ -280,6 +357,8 @@ if (( DRY_RUN == 1 )); then
     printf '  Peer IP:        %s:%s\n' "$PEER_IP" "$PORT"
     printf '  Bind IP:        %s\n' "${BIND_IP:-<OS route>}"
     printf '  Virtual Sink:   %s (capture: %s.monitor)\n' "$SINK" "$SINK"
+    printf '  Expose Sinks:   %s\n' "$EXPOSE_SINKS_TOML"
+    printf '  Contention:     %s\n' "$CONTENTION_POLICY"
     printf '  Stream Name:    %s\n' "$STREAM_NAME"
     if [[ "$PROFILE" != "tailscale-vban" ]]; then
         printf '  Key File:       %s (0600; secret never printed)\n' "$KEY_FILE"

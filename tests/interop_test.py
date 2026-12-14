@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""AudioBridge cross-language (Rust <-> Swift) live UDP interop and adversarial security suite.
+"""AudioBridge v0.2 cross-language (Rust <-> Swift+FFI) live UDP interop,
+multi-sink LIST_SINKS discovery, shared-pool domain HKDF, and 35-attack
+adversarial MITM security regression suite.
 
 Uses Python 3 standard library only (zero third-party dependencies).
-Uses ephemeral loopback ports and temporary directories with fresh ephemeral PSKs.
+Uses ephemeral 127.0.0.1 ports and temporary directories with fresh ephemeral PSKs.
 """
 
 from __future__ import annotations
@@ -58,16 +60,9 @@ def find_swift_bin(override: Optional[str]) -> Optional[Path]:
     if override:
         p = Path(override).expanduser().resolve()
         return p if p.is_file() and os.access(p, os.X_OK) else None
-    for candidate in (
-        REPO_ROOT / "macos" / ".build" / "debug" / "AudioBridgeInterop",
-        REPO_ROOT / "macos" / ".build" / "release" / "AudioBridgeInterop",
-        REPO_ROOT / "macos" / ".build" / "out" / "Products" / "Debug" / "AudioBridgeInterop",
-        REPO_ROOT / "macos" / ".build" / "out" / "Products" / "Release" / "AudioBridgeInterop",
-        REPO_ROOT / "macos" / ".build" / "arm64-apple-macosx" / "debug" / "AudioBridgeInterop",
-        REPO_ROOT / "macos" / ".build" / "x86_64-apple-macosx" / "debug" / "AudioBridgeInterop",
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
+    candidate = REPO_ROOT / "macos" / "build" / "AudioBridgeInterop"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
     return None
 
 
@@ -99,6 +94,27 @@ def parse_json_stdout(proc_out: str, label: str) -> dict[str, Any]:
     raise AssertionError(f"{label}: expected JSON object in stdout, got: {proc_out!r}")
 
 
+def parse_json_array_stdout(proc_out: str, label: str) -> list[Any]:
+    text = proc_out.strip()
+    if text:
+        try:
+            data = json.loads(text)
+            if isinstance(data, list):
+                return data
+        except json.JSONDecodeError:
+            pass
+    lines = [ln.strip() for ln in proc_out.splitlines() if ln.strip()]
+    for line in reversed(lines):
+        if line.startswith("[") and line.endswith("]"):
+            try:
+                data = json.loads(line)
+                if isinstance(data, list):
+                    return data
+            except json.JSONDecodeError:
+                pass
+    raise AssertionError(f"{label}: expected JSON array in stdout, got: {proc_out!r}")
+
+
 def assert_hex64(value: Any, label: str) -> str:
     if not isinstance(value, str) or not HEX64_RE.match(value):
         raise AssertionError(f"{label}: expected 64-char hex sha256_pcm, got {value!r}")
@@ -113,6 +129,54 @@ def generate_ephemeral_key(rust_bin: Path, tmp_dir: Path, name: str = "ephemeral
     return key_path
 
 
+def build_forged_list_sinks_req() -> bytes:
+    """Build a 64-byte forged/unauthenticated AB01 ListSinksReq (packet_type=4) packet."""
+    # AB01 header (48 bytes):
+    #   0..4   magic ("AB01")
+    #   4      version (1)
+    #   5      packet_type (4 = ListSinksReq)
+    #   6      sample_format (0)
+    #   7      channels (0)
+    #   8..12  sample_rate (0)
+    #   12..14 frame_count (0)
+    #   14     flags (0)
+    #   15     sink_slot (0)
+    #   16..32 session_id (16 random bytes)
+    #   32..40 sequence (1)
+    #   40..48 timestamp_sec (current UTC unix seconds)
+    # + 16-byte forged Poly1305 tag = 64 bytes total.
+    header = struct.pack(
+        "<4sBBBBIHBB16sQQ",
+        b"AB01",
+        1,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        os.urandom(16),
+        1,
+        int(time.time()),
+    )
+    assert len(header) == 48
+    forged_tag = os.urandom(16)
+    return header + forged_tag
+
+
+def assert_exposed_sinks_match(sinks: list[Any], label: str) -> None:
+    if len(sinks) != 2:
+        raise AssertionError(f"{label}: expected 2 exposed sinks, got {sinks!r}")
+    by_slot = {entry.get("slot"): entry for entry in sinks if isinstance(entry, dict)}
+    s1 = by_slot.get(1)
+    s2 = by_slot.get(2)
+    if not s1 or s1.get("name") != "Desk Speakers":
+        raise AssertionError(f"{label}: expected slot 1 = 'Desk Speakers', got {sinks!r}")
+    if not s2 or s2.get("name") != "HDMI Monitor":
+        raise AssertionError(f"{label}: expected slot 2 = 'HDMI Monitor', got {sinks!r}")
+
+
 def run_mitm_attack_against_receiver(
     *,
     receiver_label: str,
@@ -122,9 +186,9 @@ def run_mitm_attack_against_receiver(
     expected_frames: int,
     expected_sha256: str,
 ) -> str:
-    """Run full live UDP MITM attack suite against a real receiver process.
+    """Run full 35-attack live UDP MITM suite against a real receiver process.
 
-    Captures genuine encrypted packets from the peer sender, injects 33 crafted
+    Captures genuine encrypted packets from the peer sender, injects 35 crafted
     attacks before and during genuine delivery, verifies zero UDP reflection,
     and verifies the receiver accepts all genuine packets with exact PCM SHA-256.
     """
@@ -161,7 +225,7 @@ def run_mitm_attack_against_receiver(
         target_addr = ("127.0.0.1", recv_port)
         injected_count = 0
 
-        # Phase 1: Pre-delivery attacks (truncated, oversized > 1232 MTU, garbage)
+        # Phase 1: Pre-delivery attacks (3 attacks: truncated, oversized > 1232 MTU, garbage)
         pre_attacks = [
             b"AB01" + os.urandom(16),           # 20 bytes (truncated)
             b"AB01" + os.urandom(1296),         # 1300 bytes (> 1232 MTU)
@@ -221,43 +285,55 @@ def run_mitm_attack_against_receiver(
         relay_sock.sendto(pkt0, target_addr)
         time.sleep(0.008)
 
-        # Craft attacks derived from pkt0
+        # Craft 32 during-delivery attacks (total = 3 + 32 = 35 attacks):
         # 1) Bit-flipped AAD header (offset 10)
         aad_flip = bytearray(pkt0)
         aad_flip[10] ^= 0x01
 
-        # 2) Bit-flipped ciphertext (offset 60)
+        # 2) Bit-flipped sink_slot AAD byte (offset 15)
+        sink_slot_flip = bytearray(pkt0)
+        sink_slot_flip[15] ^= 0x01
+
+        # 3) Bit-flipped ciphertext (offset 60)
         ct_flip = bytearray(pkt0)
         ct_flip[60] ^= 0x01
 
-        # 3) Bit-flipped Poly1305 tag (last byte)
+        # 4) Bit-flipped Poly1305 tag (last byte)
         tag_flip = bytearray(pkt0)
         tag_flip[-1] ^= 0x01
 
-        # 4) Forged high-sequence poisoning packet (seq = 2^63, invalid tag)
+        # 5) Forged high-sequence anti-replay poisoning packet (seq = 2^63, invalid tag)
         high_seq = bytearray(pkt0)
         high_seq[32:40] = struct.pack("<Q", 1 << 63)
 
+        # 6) Forged unauthenticated ListSinksReq control probe (64 bytes, packet_type = 4)
+        forged_list_sinks = build_forged_list_sinks_req()
+
         during_attacks: list[bytes] = [
             bytes(aad_flip),
+            bytes(sink_slot_flip),
             bytes(ct_flip),
             bytes(tag_flip),
             bytes(high_seq),
+            forged_list_sinks,
         ]
 
-        # 5) 25 forged random-session_id packets (unknown-session HKDF flood)
+        # 7..31) 25 forged random-session_id packets (unknown-session HKDF flood)
         for _ in range(25):
             flood = bytearray(pkt0)
             flood[16:32] = os.urandom(16)
             during_attacks.append(bytes(flood))
 
-        # 6) Exact replay duplicate of first genuine packet AFTER forwarding it
+        # 32) Exact post-delivery replay duplicate of first genuine packet
         during_attacks.append(pkt0)
 
         for pkt in during_attacks:
             attacker_sock.sendto(pkt, target_addr)
             injected_count += 1
             time.sleep(0.0015)
+
+        if injected_count != 35:
+            raise AssertionError(f"internal test bug: expected 35 injected attacks, got {injected_count}")
 
         # Let receiver process all injected attacks before delivering remaining genuine packets
         time.sleep(0.03)
@@ -323,9 +399,9 @@ def run_mitm_attack_against_receiver(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="AudioBridge live UDP interop & security suite")
+    parser = argparse.ArgumentParser(description="AudioBridge v0.2 live UDP interop & security suite")
     parser.add_argument("--rust-bin", help="Path to Rust audiobridge binary")
-    parser.add_argument("--swift-bin", help="Path to Swift AudioBridgeInterop binary")
+    parser.add_argument("--swift-bin", help="Path to Swift+FFI AudioBridgeInterop binary")
     args = parser.parse_args()
 
     is_macos = sys.platform == "darwin"
@@ -341,13 +417,13 @@ def main() -> int:
 
     if is_macos and swift_bin is None:
         print(
-            "ERROR: Swift `AudioBridgeInterop` binary not found on macOS. Build with `cd macos && swift build --product AudioBridgeInterop` or pass --swift-bin.",
+            "ERROR: Swift+FFI `AudioBridgeInterop` binary not found on macOS. Build with `cd macos && ./build-app.sh` or pass --swift-bin.",
             file=sys.stderr,
         )
         return 2
 
-    print(f"Rust binary:  {rust_bin}")
-    print(f"Swift binary: {swift_bin if swift_bin else '(Linux Rust-only mode)'}")
+    print(f"Rust binary:      {rust_bin}")
+    print(f"Swift+FFI binary: {swift_bin if swift_bin else '(Linux Rust-only mode)'}")
     print()
 
     results: list[CaseResult] = []
@@ -367,7 +443,7 @@ def main() -> int:
         rust_baseline_sha256: Optional[str] = None
 
         # ------------------------------------------------------------------
-        # 1. Canonical Golden Vectors (Swift)
+        # 1. Canonical v2.0 Golden Vectors (Swift+FFI)
         # ------------------------------------------------------------------
         if swift_bin is not None:
             def test_swift_golden_vectors() -> str:
@@ -377,20 +453,20 @@ def main() -> int:
                     raise AssertionError(f"exit {res.returncode}: {res.stderr.strip()}")
                 rep = parse_json_stdout(res.stdout, "swift verify-vectors")
                 expected = {
-                    "ab01_passed": 3,
-                    "negative_passed": 5,
+                    "ab01_passed": 5,
+                    "negative_passed": 6,
                     "vban_passed": 1,
-                    "total_passed": 9,
+                    "total_passed": 12,
                 }
                 for k, v in expected.items():
                     if rep.get(k) != v:
                         raise AssertionError(f"{k}={rep.get(k)!r}, expected {v}")
-                return "ab01=3, negative=5, vban=1, total=9"
+                return "ab01=5, negative=6, vban=1, total=12"
 
-            run_case("1. Golden Vectors", "Swift canonical test-vectors.json", test_swift_golden_vectors)
+            run_case("1. Golden Vectors", "Swift+FFI canonical v2.0 test-vectors.json", test_swift_golden_vectors)
 
         # ------------------------------------------------------------------
-        # 2. Live Swift -> Rust AEAD UDP
+        # 2. Live Swift+FFI -> Rust AEAD UDP (with --sink-slot 2)
         # ------------------------------------------------------------------
         if swift_bin is not None:
             def test_swift_to_rust_udp() -> str:
@@ -404,6 +480,7 @@ def main() -> int:
                         "--bind-ip", "127.0.0.1",
                         "--port", str(port),
                         "--key-file", str(psk_path),
+                        "--expose-sinks", "Desk Speakers,HDMI Monitor",
                         "--output", "capture-json",
                         "--expect", "10",
                         "--timeout", "10",
@@ -422,6 +499,7 @@ def main() -> int:
                             "--host", "127.0.0.1",
                             "--port", str(port),
                             "--key-file", str(psk_path),
+                            "--sink-slot", "2",
                             "--packets", "10",
                         ],
                         timeout=10,
@@ -447,16 +525,17 @@ def main() -> int:
                         raise AssertionError(f"PCM SHA-256 mismatch: recv={recv_sha} != send={sender_sha}")
 
                     swift_baseline_sha256 = recv_sha
-                    return f"accepted=10, rejected=0, frames=2560, sha256={recv_sha[:12]}..."
+                    return f"slot=2, accepted=10, rejected=0, frames=2560, sha256={recv_sha[:12]}..."
                 finally:
                     if recv_proc.poll() is None:
                         recv_proc.terminate()
                         recv_proc.wait(timeout=3)
 
-            run_case("2. Live UDP Interop", "Swift -> Rust AB01 AEAD UDP", test_swift_to_rust_udp)
+            run_case("2. Live UDP Interop", "Swift+FFI -> Rust AB01 AEAD UDP (--sink-slot 2)", test_swift_to_rust_udp)
 
         # ------------------------------------------------------------------
-        # 3. Live Rust -> Swift AEAD UDP (or Rust -> Rust on Linux)
+        # 3. Live Rust -> Swift+FFI AEAD UDP (--sink-slot 1, --pool-domain home-pool)
+        #    (or Rust -> Rust on Linux)
         # ------------------------------------------------------------------
         if swift_bin is not None:
             def test_rust_to_swift_udp() -> str:
@@ -469,6 +548,8 @@ def main() -> int:
                         "--bind", "127.0.0.1",
                         "--port", str(port),
                         "--key-file", str(psk_path),
+                        "--pool-domain", "home-pool",
+                        "--expose-sinks", "Desk Speakers,HDMI Monitor",
                         "--expect", "10",
                         "--timeout", "10",
                     ],
@@ -487,6 +568,8 @@ def main() -> int:
                             "--peer-ip", "127.0.0.1",
                             "--port", str(port),
                             "--key-file", str(psk_path),
+                            "--pool-domain", "home-pool",
+                            "--sink-slot", "1",
                             "--source", "test-tone",
                             "--packets", "10",
                             "--pace-ms", "8",
@@ -510,13 +593,17 @@ def main() -> int:
                         raise AssertionError(f"frames={recv_rep.get('frames')}, expected 2560")
 
                     rust_baseline_sha256 = recv_sha
-                    return f"accepted=10, rejected=0, frames=2560, sha256={recv_sha[:12]}..."
+                    return f"slot=1, pool=home-pool, accepted=10, rejected=0, frames=2560, sha256={recv_sha[:12]}..."
                 finally:
                     if recv_proc.poll() is None:
                         recv_proc.terminate()
                         recv_proc.wait(timeout=3)
 
-            run_case("3. Live UDP Interop", "Rust -> Swift AB01 AEAD UDP", test_rust_to_swift_udp)
+            run_case(
+                "3. Live UDP Interop",
+                "Rust -> Swift+FFI AB01 AEAD UDP (slot=1, pool=home-pool)",
+                test_rust_to_swift_udp,
+            )
         else:
             def test_rust_to_rust_udp() -> str:
                 nonlocal rust_baseline_sha256
@@ -529,6 +616,8 @@ def main() -> int:
                         "--bind-ip", "127.0.0.1",
                         "--port", str(port),
                         "--key-file", str(psk_path),
+                        "--pool-domain", "home-pool",
+                        "--expose-sinks", "Desk Speakers,HDMI Monitor",
                         "--output", "capture-json",
                         "--expect", "10",
                         "--timeout", "10",
@@ -548,6 +637,8 @@ def main() -> int:
                             "--peer-ip", "127.0.0.1",
                             "--port", str(port),
                             "--key-file", str(psk_path),
+                            "--pool-domain", "home-pool",
+                            "--sink-slot", "1",
                             "--source", "test-tone",
                             "--packets", "10",
                             "--pace-ms", "8",
@@ -571,21 +662,156 @@ def main() -> int:
                         raise AssertionError(f"frames={recv_rep.get('frames')}, expected 2560")
 
                     rust_baseline_sha256 = recv_sha
-                    return f"accepted=10, rejected=0, frames=2560, sha256={recv_sha[:12]}..."
+                    return f"slot=1, pool=home-pool, accepted=10, rejected=0, frames=2560, sha256={recv_sha[:12]}..."
                 finally:
                     if recv_proc.poll() is None:
                         recv_proc.terminate()
                         recv_proc.wait(timeout=3)
 
-            run_case("2. Live UDP Interop", "Rust -> Rust AB01 AEAD UDP (Linux)", test_rust_to_rust_udp)
+            run_case(
+                "2. Live UDP Interop",
+                "Rust -> Rust AB01 AEAD UDP (slot=1, pool=home-pool, Linux)",
+                test_rust_to_rust_udp,
+            )
 
         # ------------------------------------------------------------------
-        # 4. Live Adversarial MITM Attack Suite
+        # 4. Live Authenticated LIST_SINKS & Unauthenticated Silent-Drop Oracle
+        # ------------------------------------------------------------------
+        def test_list_sinks_and_silent_drop_oracle() -> str:
+            port = alloc_udp_port()
+            pool_cfg = tmp_dir / "sinks_pool.toml"
+
+            init_res = run_cmd(
+                [
+                    str(rust_bin),
+                    "pool", "init",
+                    "--output", str(pool_cfg),
+                    "--name", "TestNode",
+                    "--profile", "lan",
+                    "--listen-ip", "127.0.0.1",
+                    "--listen-port", str(port),
+                ]
+            )
+            if init_res.returncode != 0:
+                raise AssertionError(f"pool init failed: {init_res.stderr.strip()}")
+
+            add_res = run_cmd(
+                [
+                    str(rust_bin),
+                    "pool", "add",
+                    "--config", str(pool_cfg),
+                    "--id", "desk-rx",
+                    "--name", "Desk Receiver",
+                    "--profile", "lan",
+                    "--host", "127.0.0.1",
+                    "--port", str(port),
+                    "--key-file", str(psk_path),
+                ]
+            )
+            if add_res.returncode != 0:
+                raise AssertionError(f"pool add failed: {add_res.stderr.strip()}")
+
+            recv_proc = subprocess.Popen(
+                [
+                    str(rust_bin),
+                    "recv",
+                    "--profile", "lan",
+                    "--bind-ip", "127.0.0.1",
+                    "--port", str(port),
+                    "--key-file", str(psk_path),
+                    "--expose-sinks", "Desk Speakers,HDMI Monitor",
+                    "--output", "capture-json",
+                    "--expect", "100",
+                    "--timeout", "15",
+                ],
+                cwd=str(REPO_ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                time.sleep(0.25)
+                if recv_proc.poll() is not None:
+                    out, err = recv_proc.communicate(timeout=2)
+                    raise AssertionError(
+                        f"LIST_SINKS receiver exited prematurely ({recv_proc.returncode}): {out!r} {err!r}"
+                    )
+
+                checked_clients: list[str] = []
+
+                # 4a) Authenticated Rust CLI query (`audiobridge sinks --config <pool.toml> --peer desk-rx --json`)
+                rust_q = run_cmd(
+                    [
+                        str(rust_bin),
+                        "sinks",
+                        "--config", str(pool_cfg),
+                        "--peer", "desk-rx",
+                        "--timeout-ms", "2000",
+                        "--json",
+                    ],
+                    timeout=10,
+                )
+                if rust_q.returncode != 0:
+                    raise AssertionError(f"Rust `sinks --peer` failed: {rust_q.stderr.strip()}")
+                rust_sinks = parse_json_array_stdout(rust_q.stdout, "Rust sinks --peer")
+                assert_exposed_sinks_match(rust_sinks, "Rust sinks --peer")
+                checked_clients.append("Rust CLI")
+
+                # 4b) Authenticated Swift+FFI query (`AudioBridgeInterop query-sinks`) on macOS
+                if swift_bin is not None:
+                    swift_q = run_cmd(
+                        [
+                            str(swift_bin),
+                            "query-sinks",
+                            "--host", "127.0.0.1",
+                            "--port", str(port),
+                            "--key-file", str(psk_path),
+                            "--timeout-ms", "2000",
+                        ],
+                        timeout=10,
+                    )
+                    if swift_q.returncode != 0:
+                        raise AssertionError(f"Swift query-sinks failed: {swift_q.stderr.strip()}")
+                    swift_sinks = parse_json_array_stdout(swift_q.stdout, "Swift query-sinks")
+                    assert_exposed_sinks_match(swift_sinks, "Swift query-sinks")
+                    checked_clients.append("Swift+FFI")
+
+                # 4c) Unauthenticated forged ListSinksReq (64 B, packet_type=4) -> MUST receive ZERO bytes in 250ms
+                probe_sock.bind(("127.0.0.1", 0))
+                probe_sock.setblocking(False)
+                forged = build_forged_list_sinks_req()
+                probe_sock.sendto(forged, ("127.0.0.1", port))
+                readable, _, _ = select.select([probe_sock], [], [], 0.25)
+                if readable:
+                    replied, _src = probe_sock.recvfrom(4096)
+                    raise AssertionError(
+                        f"unauthenticated LIST_SINKS oracle leak: receiver replied {len(replied)} bytes!"
+                    )
+
+                return f"clients={'+'.join(checked_clients)}, sinks=[1:Desk Speakers, 2:HDMI Monitor], unauth_reply=0 B"
+            finally:
+                probe_sock.close()
+                if recv_proc.poll() is None:
+                    recv_proc.terminate()
+                    try:
+                        recv_proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        recv_proc.kill()
+
+        run_case(
+            "4. Multi-Sink LIST_SINKS",
+            "Authenticated LIST_SINKS + unauthenticated silent-drop oracle",
+            test_list_sinks_and_silent_drop_oracle,
+        )
+
+        # ------------------------------------------------------------------
+        # 5. Live 35-Attack Adversarial MITM Relay
         # ------------------------------------------------------------------
         def test_mitm_against_rust_receiver() -> str:
             if swift_bin is not None:
                 if swift_baseline_sha256 is None:
-                    raise AssertionError("Swift -> Rust baseline did not establish sha256_pcm")
+                    raise AssertionError("Swift+FFI -> Rust baseline did not establish sha256_pcm")
                 baseline = swift_baseline_sha256
                 sender_factory = lambda relay_port: [
                     str(swift_bin),
@@ -593,6 +819,7 @@ def main() -> int:
                     "--host", "127.0.0.1",
                     "--port", str(relay_port),
                     "--key-file", str(psk_path),
+                    "--sink-slot", "2",
                     "--packets", "10",
                 ]
             else:
@@ -606,6 +833,7 @@ def main() -> int:
                     "--peer-ip", "127.0.0.1",
                     "--port", str(relay_port),
                     "--key-file", str(psk_path),
+                    "--sink-slot", "2",
                     "--source", "test-tone",
                     "--packets", "10",
                     "--pace-ms", "8",
@@ -620,6 +848,7 @@ def main() -> int:
                     "--bind-ip", "127.0.0.1",
                     "--port", str(recv_port),
                     "--key-file", str(psk_path),
+                    "--expose-sinks", "Desk Speakers,HDMI Monitor",
                     "--output", "capture-json",
                     "--expect", "10",
                     "--timeout", "15",
@@ -631,23 +860,25 @@ def main() -> int:
             )
 
         run_case(
-            "4. Adversarial MITM",
-            "Live MITM attacks vs Rust receiver (33 attacks + zero reflection)",
+            "5. Adversarial MITM",
+            "Live 35-attack MITM vs Rust receiver (sink_slot AAD + zero reflection)",
             test_mitm_against_rust_receiver,
         )
 
         if swift_bin is not None:
             def test_mitm_against_swift_receiver() -> str:
                 if rust_baseline_sha256 is None:
-                    raise AssertionError("Rust -> Swift baseline did not establish sha256_pcm")
+                    raise AssertionError("Rust -> Swift+FFI baseline did not establish sha256_pcm")
                 return run_mitm_attack_against_receiver(
-                    receiver_label="Swift receiver",
+                    receiver_label="Swift+FFI receiver",
                     receiver_cmd_factory=lambda recv_port: [
                         str(swift_bin),
                         "recv-udp",
                         "--bind", "127.0.0.1",
                         "--port", str(recv_port),
                         "--key-file", str(psk_path),
+                        "--pool-domain", "home-pool",
+                        "--expose-sinks", "Desk Speakers,HDMI Monitor",
                         "--expect", "10",
                         "--timeout", "15",
                     ],
@@ -658,6 +889,8 @@ def main() -> int:
                         "--peer-ip", "127.0.0.1",
                         "--port", str(relay_port),
                         "--key-file", str(psk_path),
+                        "--pool-domain", "home-pool",
+                        "--sink-slot", "1",
                         "--source", "test-tone",
                         "--packets", "10",
                         "--pace-ms", "8",
@@ -668,13 +901,13 @@ def main() -> int:
                 )
 
             run_case(
-                "4. Adversarial MITM",
-                "Live MITM attacks vs Swift receiver (33 attacks + zero reflection)",
+                "5. Adversarial MITM",
+                "Live 35-attack MITM vs Swift+FFI receiver (sink_slot AAD + zero reflection)",
                 test_mitm_against_swift_receiver,
             )
 
         # ------------------------------------------------------------------
-        # 5. CLI & Permission Hardening Regression Tests
+        # 6. CLI, Pool, Daemon & Hardening Regression Checks
         # ------------------------------------------------------------------
         def test_keygen_0600_no_leak() -> str:
             gen_key = tmp_dir / "keygen_check.key"
@@ -692,7 +925,7 @@ def main() -> int:
                 raise AssertionError("keygen leaked secret key material to stdout/stderr!")
             return "mode=0600, len=43, zero key bytes printed"
 
-        run_case("5. CLI & Hardening", "keygen writes 0600 & prints zero key bytes", test_keygen_0600_no_leak)
+        run_case("6. CLI & Hardening", "keygen writes 0600 & prints zero key bytes", test_keygen_0600_no_leak)
 
         bad_key = tmp_dir / "insecure_0644.key"
         bad_key.write_text(psk_path.read_text(encoding="utf-8"), encoding="utf-8")
@@ -718,7 +951,7 @@ def main() -> int:
                 raise AssertionError("Rust recv unexpectedly accepted 0644 keyfile")
             return f"rejected with exit={res.returncode}"
 
-        run_case("5. CLI & Hardening", "Rust recv rejects 0644 keyfile", test_rust_rejects_0644_keyfile)
+        run_case("6. CLI & Hardening", "Rust recv rejects 0644 keyfile", test_rust_rejects_0644_keyfile)
 
         if swift_bin is not None:
             def test_swift_rejects_0644_keyfile() -> str:
@@ -736,10 +969,10 @@ def main() -> int:
                     timeout=5,
                 )
                 if res.returncode == 0:
-                    raise AssertionError("Swift recv-udp unexpectedly accepted 0644 keyfile")
+                    raise AssertionError("Swift+FFI recv-udp unexpectedly accepted 0644 keyfile")
                 return f"rejected with exit={res.returncode}"
 
-            run_case("5. CLI & Hardening", "Swift recv-udp rejects 0644 keyfile", test_swift_rejects_0644_keyfile)
+            run_case("6. CLI & Hardening", "Swift+FFI recv-udp rejects 0644 keyfile", test_swift_rejects_0644_keyfile)
 
         def test_init_rejects_lan_vban() -> str:
             out_cfg = tmp_dir / "lan_vban.toml"
@@ -758,7 +991,7 @@ def main() -> int:
                 raise AssertionError("init unexpectedly allowed plaintext VBAN on lan profile")
             return f"rejected with exit={res.returncode}"
 
-        run_case("5. CLI & Hardening", "init rejects --profile lan --wire-format vban", test_init_rejects_lan_vban)
+        run_case("6. CLI & Hardening", "init rejects --profile lan --wire-format vban", test_init_rejects_lan_vban)
 
         def test_init_rejects_non_cgnat_tailscale() -> str:
             out_cfg = tmp_dir / "ts_bad.toml"
@@ -778,7 +1011,7 @@ def main() -> int:
             return f"rejected with exit={res.returncode}"
 
         run_case(
-            "5. CLI & Hardening",
+            "6. CLI & Hardening",
             "init rejects non-CGNAT IPs on tailscale-vban",
             test_init_rejects_non_cgnat_tailscale,
         )
@@ -808,7 +1041,7 @@ def main() -> int:
             return f"rejected newline (exit={res1.returncode}) & braces/quotes (exit={res2.returncode})"
 
         run_case(
-            "5. CLI & Hardening",
+            "6. CLI & Hardening",
             "pipewire-config rejects newline & syntax injection",
             test_pipewire_config_rejects_injection,
         )
@@ -818,9 +1051,33 @@ def main() -> int:
             send_sh = str(REPO_ROOT / "linux" / "install-sender.sh")
 
             good_cmds = [
-                ["bash", recv_sh, "--profile", "lan", "--bind-ip", "192.168.1.50", "--peer-ip", "192.168.1.42", "--sink", "alsa_output.usb", "--dry-run"],
-                ["bash", recv_sh, "--profile", "tailscale-vban", "--bind-ip", "100.64.0.10", "--peer-ip", "100.64.0.20", "--sink", "alsa_output.usb", "--dry-run"],
-                ["bash", send_sh, "--profile", "tailscale-e2e", "--bind-ip", "100.64.0.10", "--peer-ip", "100.64.0.20", "--dry-run"],
+                [
+                    "bash", recv_sh,
+                    "--profile", "lan",
+                    "--bind-ip", "192.168.1.50",
+                    "--peer-ip", "192.168.1.42",
+                    "--sink", "alsa_output.usb",
+                    "--expose-sinks", "alsa_output.usb,alsa_output.hdmi",
+                    "--contention-policy", "mix",
+                    "--dry-run",
+                ],
+                [
+                    "bash", recv_sh,
+                    "--profile", "tailscale-vban",
+                    "--bind-ip", "100.64.0.10",
+                    "--peer-ip", "100.64.0.20",
+                    "--sink", "alsa_output.usb",
+                    "--dry-run",
+                ],
+                [
+                    "bash", send_sh,
+                    "--profile", "tailscale-e2e",
+                    "--bind-ip", "100.64.0.10",
+                    "--peer-ip", "100.64.0.20",
+                    "--expose-sinks", "*",
+                    "--contention-policy", "reject-busy",
+                    "--dry-run",
+                ],
             ]
             for cmd in good_cmds:
                 r = run_cmd(cmd)
@@ -828,10 +1085,50 @@ def main() -> int:
                     raise AssertionError(f"valid dry-run failed ({r.returncode}): {cmd} -> {r.stderr.strip()}")
 
             bad_cmds = [
-                ["bash", recv_sh, "--profile", "tailscale-vban", "--bind-ip", "192.168.1.50", "--peer-ip", "100.64.0.20", "--sink", "alsa_output.usb", "--dry-run"],
-                ["bash", send_sh, "--profile", "tailscale-e2e", "--peer-ip", "192.168.1.42", "--dry-run"],
-                ["bash", recv_sh, "--profile", "lan", "--bind-ip", "192.168.1.50", "--sink", 'alsa" ; { }', "--dry-run"],
-                ["bash", send_sh, "--profile", "lan", "--peer-ip", "192.168.1.42", "--sink", 'bad;sink', "--dry-run"],
+                [
+                    "bash", recv_sh,
+                    "--profile", "tailscale-vban",
+                    "--bind-ip", "192.168.1.50",
+                    "--peer-ip", "100.64.0.20",
+                    "--sink", "alsa_output.usb",
+                    "--dry-run",
+                ],
+                [
+                    "bash", send_sh,
+                    "--profile", "tailscale-e2e",
+                    "--peer-ip", "192.168.1.42",
+                    "--dry-run",
+                ],
+                [
+                    "bash", recv_sh,
+                    "--profile", "lan",
+                    "--bind-ip", "192.168.1.50",
+                    "--sink", 'alsa" ; { }',
+                    "--dry-run",
+                ],
+                [
+                    "bash", send_sh,
+                    "--profile", "lan",
+                    "--peer-ip", "192.168.1.42",
+                    "--sink", "bad;sink",
+                    "--dry-run",
+                ],
+                [
+                    "bash", recv_sh,
+                    "--profile", "lan",
+                    "--bind-ip", "192.168.1.50",
+                    "--sink", "alsa_output.usb",
+                    "--expose-sinks", 'bad"sink',
+                    "--dry-run",
+                ],
+                [
+                    "bash", recv_sh,
+                    "--profile", "lan",
+                    "--bind-ip", "192.168.1.50",
+                    "--sink", "alsa_output.usb",
+                    "--contention-policy", "invalid",
+                    "--dry-run",
+                ],
             ]
             for cmd in bad_cmds:
                 r = run_cmd(cmd)
@@ -841,7 +1138,7 @@ def main() -> int:
             return f"{len(good_cmds)} valid dry-runs passed, {len(bad_cmds)} invalid/injection cases rejected"
 
         run_case(
-            "5. CLI & Hardening",
+            "6. CLI & Hardening",
             "linux/install-{receiver,sender}.sh dry-run & validation",
             test_linux_installers_dry_run_and_validation,
         )
