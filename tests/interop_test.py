@@ -177,6 +177,36 @@ def assert_exposed_sinks_match(sinks: list[Any], label: str) -> None:
         raise AssertionError(f"{label}: expected slot 2 = 'HDMI Monitor', got {sinks!r}")
 
 
+def wait_for_receiver_ready(
+    proc: subprocess.Popen[str],
+    label: str,
+    timeout: float = 10.0,
+) -> None:
+    """Block until receiver emits 'Listening on ' on stderr (after UdpSocket::bind)."""
+    assert proc.stderr is not None
+    fd = proc.stderr.fileno()
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        remaining = max(0.01, min(0.1, deadline - time.monotonic()))
+        readable, _, _ = select.select([fd], [], [], remaining)
+        if readable:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"Listening on " in buf:
+                return
+        if proc.poll() is not None:
+            break
+    out, err = proc.communicate(timeout=2)
+    seen = buf.decode("utf-8", errors="replace")
+    raise AssertionError(
+        f"{label} did not become ready within {timeout:.1f}s (rc={proc.returncode}): "
+        f"stderr_prefix={seen!r} stdout={out!r} stderr={err!r}"
+    )
+
+
 def run_mitm_attack_against_receiver(
     *,
     receiver_label: str,
@@ -215,12 +245,7 @@ def run_mitm_attack_against_receiver(
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(0.25)
-        if recv_proc.poll() is not None:
-            out, err = recv_proc.communicate(timeout=2)
-            raise AssertionError(
-                f"{receiver_label} exited prematurely ({recv_proc.returncode}): stdout={out!r} stderr={err!r}"
-            )
+        wait_for_receiver_ready(recv_proc, receiver_label, timeout=10.0)
 
         target_addr = ("127.0.0.1", recv_port)
         injected_count = 0
@@ -491,7 +516,7 @@ def main() -> int:
                     text=True,
                 )
                 try:
-                    time.sleep(0.25)
+                    wait_for_receiver_ready(recv_proc, "Rust recv", timeout=10.0)
                     send_res = run_cmd(
                         [
                             str(swift_bin),
@@ -559,7 +584,7 @@ def main() -> int:
                     text=True,
                 )
                 try:
-                    time.sleep(0.25)
+                    wait_for_receiver_ready(recv_proc, "Rust recv", timeout=10.0)
                     send_res = run_cmd(
                         [
                             str(rust_bin),
@@ -628,7 +653,7 @@ def main() -> int:
                     text=True,
                 )
                 try:
-                    time.sleep(0.25)
+                    wait_for_receiver_ready(recv_proc, "Rust recv", timeout=10.0)
                     send_res = run_cmd(
                         [
                             str(rust_bin),
@@ -731,12 +756,7 @@ def main() -> int:
             )
             probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                time.sleep(0.25)
-                if recv_proc.poll() is not None:
-                    out, err = recv_proc.communicate(timeout=2)
-                    raise AssertionError(
-                        f"LIST_SINKS receiver exited prematurely ({recv_proc.returncode}): {out!r} {err!r}"
-                    )
+                wait_for_receiver_ready(recv_proc, "LIST_SINKS receiver", timeout=10.0)
 
                 checked_clients: list[str] = []
 

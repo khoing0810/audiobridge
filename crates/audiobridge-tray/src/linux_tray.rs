@@ -4,8 +4,9 @@
 use crate::state::TrayState;
 use audiobridge_core::config::{AdvancedConfig, NodeConfig, PoolConfig};
 use audiobridge_core::transport::TransportProfile;
+use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
-use ksni::{MenuItem, ToolTip, Tray, TrayService};
+use ksni::{MenuItem, ToolTip, Tray};
 use std::path::Path;
 use std::process::Command;
 
@@ -244,10 +245,14 @@ impl Tray for AudioBridgeTray {
     }
 }
 
-/// Runs the blocking `ksni` StatusNotifierItem tray event loop on Linux.
+/// Runs the blocking `ksni` StatusNotifierItem tray event loop on Linux (pure-Rust `zbus`).
 pub fn run_tray(state: TrayState) {
-    let service = TrayService::new(AudioBridgeTray::new(state));
-    if let Err(err) = service.run() {
-        eprintln!("audiobridge-tray D-Bus service error: {err}");
+    match AudioBridgeTray::new(state).spawn() {
+        Ok(_handle) => loop {
+            std::thread::park();
+        },
+        Err(err) => {
+            eprintln!("audiobridge-tray D-Bus service error: {err}");
+        }
     }
 }

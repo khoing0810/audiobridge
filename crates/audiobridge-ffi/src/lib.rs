@@ -23,7 +23,7 @@ use audiobridge_engine::pool::{
     discover_tailscale_peers, query_peer_sinks, resolve_peer_ipv4_for_profile,
 };
 use audiobridge_engine::receiver::{
-    run_receiver_with_sink, LiveReceiver, ReceiverPullHandle, ReceiverStartConfig, RunSinkOptions,
+    run_receiver_on_socket, LiveReceiver, ReceiverPullHandle, ReceiverStartConfig, RunSinkOptions,
 };
 use audiobridge_engine::sender::{
     send_pcm_packets, send_test_tone, LiveSender, PcmSendOptions, RouteTarget, SenderConfig,
@@ -35,7 +35,8 @@ use sha2::{Digest, Sha256};
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, CStr, CString};
 use std::fs;
-use std::net::Ipv4Addr;
+use std::io::Write as _;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -1607,7 +1608,19 @@ pub unsafe extern "C" fn ab_recv_capture_json(
             stop_flag: None,
         };
         let mut sink = NullSink;
-        let report = run_receiver_with_sink(cfg, &mut sink, opts).map_err(FfiErr::from_engine)?;
+        let bind_addr = SocketAddrV4::new(cfg.bind_ip, cfg.port);
+        let socket =
+            UdpSocket::bind(bind_addr).map_err(|e| FfiErr::new(AB_ERR_IO, e.to_string()))?;
+        let _ = writeln!(
+            std::io::stderr(),
+            "Listening on {}:{} (profile: {})",
+            cfg.bind_ip,
+            cfg.port,
+            cfg.profile
+        );
+        let _ = std::io::stderr().flush();
+        let report =
+            run_receiver_on_socket(cfg, socket, &mut sink, opts).map_err(FfiErr::from_engine)?;
         let json = serde_json::to_string(&report)
             .map_err(|e| FfiErr::new(AB_ERR_INTERNAL, e.to_string()))?;
         write_out_json(out_json, &json)
