@@ -398,14 +398,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 switch result {
                 case .success(let peers):
+                    let configuredHosts = Set(self.pool.peers.map { $0.host.lowercased() })
                     let alert = NSAlert()
                     alert.messageText = "Discovered Tailscale Peers (\(peers.count))"
                     if peers.isEmpty {
-                        alert.informativeText = "No Tailscale peers found."
+                        alert.informativeText = "No Tailscale device peers found."
                     } else {
-                        alert.informativeText = peers.prefix(15).map { p in
+                        alert.informativeText = peers.prefix(20).map { p in
+                            let dot = p.online ? "●" : "○"
                             let state = p.online ? "online" : "offline"
-                            return "• \(p.hostname) — \(p.ip) (\(p.os), \(state))"
+                            let osLabel = p.os.isEmpty ? "unknown OS" : p.os
+                            let inPool = configuredHosts.contains(p.ip.lowercased())
+                                || configuredHosts.contains(p.dns_name.lowercased())
+                                || configuredHosts.contains(p.hostname.lowercased())
+                            let badge = inPool ? " [in pool]" : ""
+                            return "\(dot) \(p.hostname) — \(p.ip) (\(osLabel), \(state))\(badge)"
                         }.joined(separator: "\n")
                     }
                     alert.runModal()

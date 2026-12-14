@@ -18,7 +18,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const MACOS_TAILSCALE_BIN: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+const TAILSCALE_CANDIDATE_BINS: &[&str] = &[
+    "tailscale",
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    "/usr/local/bin/tailscale",
+    "/opt/homebrew/bin/tailscale",
+];
 
 /// Discovered Tailscale node returned by `tailscale status --json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +53,23 @@ struct TailscaleStatusPeer {
     os: String,
     #[serde(rename = "Online", default)]
     online: bool,
+    #[serde(rename = "Location", default)]
+    location: Option<serde_json::Value>,
+    #[serde(rename = "Tags", default)]
+    tags: Option<Vec<String>>,
+}
+
+fn is_vpn_exit_only_peer(entry: &TailscaleStatusPeer, dns_name: &str) -> bool {
+    if dns_name.to_ascii_lowercase().ends_with(".mullvad.ts.net") {
+        return true;
+    }
+    if entry.tags.as_ref().is_some_and(|tags| {
+        tags.iter()
+            .any(|t| t.eq_ignore_ascii_case("tag:mullvad-exit-node"))
+    }) {
+        return true;
+    }
+    entry.os.trim().is_empty() && entry.location.is_some()
 }
 
 /// Pure parser for `tailscale status --json` output (unit-testable on all platforms).
@@ -56,6 +78,11 @@ pub fn parse_tailscale_status_json(json: &str) -> Result<Vec<TailscalePeer>, Eng
     let mut peers = Vec::with_capacity(doc.peer.len());
 
     for entry in doc.peer.into_values() {
+        let dns_name = entry.dns_name.trim().trim_end_matches('.').to_string();
+        if is_vpn_exit_only_peer(&entry, &dns_name) {
+            continue;
+        }
+
         let ipv4 = entry
             .tailscale_ips
             .iter()
@@ -72,11 +99,16 @@ pub fn parse_tailscale_status_json(json: &str) -> Result<Vec<TailscalePeer>, Eng
             continue;
         };
 
-        let dns_name = entry.dns_name.trim().trim_end_matches('.').to_string();
-        let hostname = if entry.host_name.trim().is_empty() {
-            dns_name.split('.').next().unwrap_or("").to_string()
+        let raw_host = entry.host_name.trim();
+        let hostname = if raw_host.is_empty() || raw_host.eq_ignore_ascii_case("localhost") {
+            let short = dns_name.split('.').next().unwrap_or("");
+            if short.is_empty() {
+                raw_host.to_string()
+            } else {
+                short.to_string()
+            }
         } else {
-            entry.host_name.trim().to_string()
+            raw_host.to_string()
         };
 
         peers.push(TailscalePeer {
@@ -89,9 +121,13 @@ pub fn parse_tailscale_status_json(json: &str) -> Result<Vec<TailscalePeer>, Eng
     }
 
     peers.sort_by(|a, b| {
-        a.hostname
-            .to_ascii_lowercase()
-            .cmp(&b.hostname.to_ascii_lowercase())
+        b.online
+            .cmp(&a.online)
+            .then_with(|| {
+                a.hostname
+                    .to_ascii_lowercase()
+                    .cmp(&b.hostname.to_ascii_lowercase())
+            })
             .then_with(|| a.ip.cmp(&b.ip))
     });
 
@@ -99,28 +135,67 @@ pub fn parse_tailscale_status_json(json: &str) -> Result<Vec<TailscalePeer>, Eng
 }
 
 /// Discovers peers on the local tailnet by running `tailscale status --json`
-/// (with automatic fallback to macOS Tailscale.app CLI).
+/// (with automatic fallback to macOS `Tailscale.app`, `/usr/local/bin/tailscale`, and Homebrew).
+///
+/// Sets `TERM=dumb` so macOS's unified `Tailscale.app` binary enters CLI mode even when
+/// launched from a GUI `.app` bundle or LaunchAgent where `TERM` is unset.
 pub fn discover_tailscale_peers() -> Result<Vec<TailscalePeer>, EngineError> {
-    let output = match Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Command::new(MACOS_TAILSCALE_BIN)
-            .args(["status", "--json"])
-            .output()?,
-        Err(err) => return Err(EngineError::Io(err)),
-    };
+    let mut last_err: Option<EngineError> = None;
 
-    if !output.status.success() {
-        return Err(EngineError::CommandFailed {
-            command: "tailscale status --json".to_string(),
-            details: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
+    for &bin in TAILSCALE_CANDIDATE_BINS {
+        let output = match Command::new(bin)
+            .args(["status", "--json"])
+            .env("TERM", "dumb")
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                last_err = Some(EngineError::Io(err));
+                continue;
+            }
+        };
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            last_err = Some(EngineError::CommandFailed {
+                command: format!("{bin} status --json"),
+                details: stderr,
+            });
+            continue;
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json_slice = match stdout.find('{') {
+            Some(idx) => &stdout[idx..],
+            None => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if !stderr.is_empty() {
+                    stderr
+                } else {
+                    stdout.trim().to_string()
+                };
+                last_err = Some(EngineError::CommandFailed {
+                    command: format!("{bin} status --json"),
+                    details: if detail.is_empty() {
+                        "tailscale returned empty output".to_string()
+                    } else {
+                        detail
+                    },
+                });
+                continue;
+            }
+        };
+
+        return parse_tailscale_status_json(json_slice);
     }
 
-    let json = String::from_utf8_lossy(&output.stdout);
-    parse_tailscale_status_json(&json)
+    Err(last_err.unwrap_or_else(|| {
+        EngineError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "tailscale CLI not found in PATH or standard macOS install locations",
+        ))
+    }))
 }
 
 /// Resolves a peer host string (literal IPv4 or `.ts.net`/hostname) to an IPv4 address.

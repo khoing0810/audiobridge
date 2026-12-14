@@ -682,23 +682,46 @@ fn test_parse_tailscale_status_json() {
           "TailscaleIPs": ["fd7a:115c:a1e0::3"],
           "OS": "linux",
           "Online": true
+        },
+        "nodekey:dddd": {
+          "HostName": "exit-wg-001",
+          "DNSName": "exit-wg-001.mullvad.ts.net.",
+          "TailscaleIPs": ["100.64.200.1"],
+          "OS": "",
+          "Online": true,
+          "Location": {"Country": "Example"},
+          "Tags": ["tag:mullvad-exit-node"]
+        },
+        "nodekey:eeee": {
+          "HostName": "localhost",
+          "DNSName": "mobile-client.tail1234.ts.net.",
+          "TailscaleIPs": ["100.64.0.99"],
+          "OS": "iOS",
+          "Online": false
         }
       }
     }"#;
 
     let peers = parse_tailscale_status_json(status_json).expect("parse tailscale status");
-    assert_eq!(peers.len(), 2);
+    assert_eq!(peers.len(), 3);
+    // Online peers sort first.
     assert_eq!(peers[0].hostname, "fedora-studio");
     assert_eq!(peers[0].dns_name, "fedora-studio.tail1234.ts.net");
     assert_eq!(peers[0].ip, Ipv4Addr::new(100, 100, 50, 10));
     assert_eq!(peers[0].os, "linux");
     assert!(peers[0].online);
 
+    // Offline peers sort alphabetically; "localhost" falls back to MagicDNS short name.
     assert_eq!(peers[1].hostname, "MacBook-Pro");
     assert_eq!(peers[1].dns_name, "macbook-pro.tail1234.ts.net");
     assert_eq!(peers[1].ip, Ipv4Addr::new(100, 64, 0, 22));
     assert_eq!(peers[1].os, "macOS");
     assert!(!peers[1].online);
+
+    assert_eq!(peers[2].hostname, "mobile-client");
+    assert_eq!(peers[2].ip, Ipv4Addr::new(100, 64, 0, 99));
+    assert_eq!(peers[2].os, "iOS");
+    assert!(!peers[2].online);
 }
 
 #[test]
