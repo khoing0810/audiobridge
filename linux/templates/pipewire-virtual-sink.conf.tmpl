@@ -1,0 +1,20 @@
+# AudioBridge — Virtual Output Sink for Linux -> macOS Streaming
+# Installed to: ~/.config/pipewire/pipewire.conf.d/90-audiobridge-virtual-sink.conf
+#
+# Select "AudioBridge Remote Speakers" in KDE/GNOME Sound Settings to route
+# Linux desktop audio to your Mac without playing on local PC speakers.
+
+context.modules = [
+    { name = libpipewire-module-null-sink
+        args = {
+            node.name = "audiobridge-remote-sink"
+            node.description = "AudioBridge Remote Speakers"
+            media.class = "Audio/Sink"
+            audio.rate = 48000
+            audio.channels = 2
+            audio.position = [ FL FR ]
+            monitor.channel-volumes = true
+            monitor.passthrough = true
+        }
+    }
+]

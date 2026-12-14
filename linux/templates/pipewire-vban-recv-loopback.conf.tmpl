@@ -1,0 +1,37 @@
+# AudioBridge — Local Loopback PipeWire Receiver (Direct LAN AEAD / Tailscale E2E)
+# Installed to: ~/.config/pipewire/pipewire.conf.d/90-audiobridge-vban-loopback.conf
+#
+# Security: Bound STRICTLY to 127.0.0.1. Receives decrypted, authenticated PCM
+# forwarded locally by `audiobridge recv` after ChaCha20-Poly1305 verification.
+
+context.modules = [
+    { name = libpipewire-module-vban-recv
+        args = {
+            source.ip = "127.0.0.1"
+            source.port = __LOOPBACK_PORT__
+            sess.latency.msec = 25
+            stream.rules = [
+                {
+                    matches = [
+                        {
+                            vban.ip = "127.0.0.1"
+                            sess.name = "__STREAM_NAME__"
+                        }
+                    ]
+                    actions = {
+                        create-stream = {
+                            node.name = "audiobridge-loopback-recv"
+                            node.description = "AudioBridge (Authenticated)"
+                            media.class = "Stream/Output/Audio"
+                            target.object = "__SINK__"
+                            audio.format = "S16LE"
+                            audio.rate = 48000
+                            audio.channels = 2
+                            audio.position = [ FL FR ]
+                        }
+                    }
+                }
+            ]
+        }
+    }
+]

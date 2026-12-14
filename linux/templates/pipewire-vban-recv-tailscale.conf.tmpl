@@ -1,0 +1,37 @@
+# AudioBridge — Tailscale Native VBAN Fast-Path (macOS -> Linux)
+# Installed to: ~/.config/pipewire/pipewire.conf.d/90-audiobridge-vban-tailscale.conf
+#
+# Security: Bound strictly to local Tailscale CGNAT IP (100.64.0.0/10) and
+# filtered by exact sender Tailscale IP + stream name. Never bind to 0.0.0.0.
+
+context.modules = [
+    { name = libpipewire-module-vban-recv
+        args = {
+            source.ip = "__BIND_IP__"
+            source.port = __PORT__
+            sess.latency.msec = 25
+            stream.rules = [
+                {
+                    matches = [
+                        {
+                            vban.ip = "__PEER_IP__"
+                            sess.name = "__STREAM_NAME__"
+                        }
+                    ]
+                    actions = {
+                        create-stream = {
+                            node.name = "audiobridge-vban-tailscale"
+                            node.description = "AudioBridge (Tailscale VBAN)"
+                            media.class = "Stream/Output/Audio"
+                            target.object = "__SINK__"
+                            audio.format = "S16LE"
+                            audio.rate = 48000
+                            audio.channels = 2
+                            audio.position = [ FL FR ]
+                        }
+                    }
+                }
+            ]
+        }
+    }
+]

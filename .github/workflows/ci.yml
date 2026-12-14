@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust unit and integration tests
+        run: cargo test --workspace
+
+  rust-macos:
+    name: Rust (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust unit and integration tests
+        run: cargo test --workspace
+
+  swift-macos:
+    name: Swift & macOS App (macOS 15)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Swift package tests
+        working-directory: macos
+        run: swift test
+
+      - name: Build macOS app bundle
+        working-directory: macos
+        run: ./build-app.sh
+
+  interop-and-shell:
+    name: Interop & Shell (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio dev headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check shell script syntax
+        run: |
+          bash -n linux/install-receiver.sh linux/install-sender.sh macos/build-app.sh tests/run_all.sh
+
+      - name: Build Rust CLI binary for interop suite
+        run: cargo build --bin audiobridge
+
+      - name: Build Swift AudioBridgeInterop binary (macOS)
+        if: runner.os == 'macOS'
+        working-directory: macos
+        run: swift build --product AudioBridgeInterop
+
+      - name: Smoke-test Linux installer dry-run and input validation
+        run: |
+          bash linux/install-receiver.sh --help > /dev/null
+          bash linux/install-sender.sh --help > /dev/null
+          bash linux/install-receiver.sh --profile lan --bind-ip 192.168.1.50 --peer-ip 192.168.1.42 --sink alsa_output.usb --dry-run > /dev/null
+          bash linux/install-receiver.sh --profile tailscale-vban --bind-ip 100.64.0.10 --peer-ip 100.64.0.20 --sink alsa_output.usb --dry-run > /dev/null
+          bash linux/install-sender.sh --profile tailscale-e2e --bind-ip 100.64.0.10 --peer-ip 100.64.0.20 --dry-run > /dev/null
+          ! bash linux/install-receiver.sh --profile tailscale-vban --bind-ip 192.168.1.50 --peer-ip 100.64.0.20 --sink alsa_output.usb --dry-run 2>/dev/null
+          ! bash linux/install-receiver.sh --profile lan --bind-ip 192.168.1.50 --sink 'bad"sink' --dry-run 2>/dev/null
+
+      - name: Run cross-language UDP security and protocol interop suite
+        run: python3 tests/interop_test.py

@@ -1,0 +1,25 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Swift / macOS
+macos/.build/
+macos/.swiftpm/
+macos/build/
+*.xcodeproj/
+*.xcworkspace/
+.DS_Store
+
+# Secrets & local runtime configs (NEVER commit keys!)
+*.key
+*.psk
+*.env
+local.toml
+secrets/
+
+# Logs & temp
+*.log
+*.tmp
+.pytest_cache/
+__pycache__/

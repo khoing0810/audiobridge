@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+# AudioBridge Linux Sender Installer (Linux -> macOS, zero sudo, PipeWire virtual sink + systemd)
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEMPLATE_DIR="${SCRIPT_DIR}/templates"
+
+PROFILE=""
+BIND_IP=""
+PEER_IP=""
+PORT=""
+SINK="audiobridge-remote-sink"
+STREAM_NAME="AudioBridge"
+KEY_FILE=""
+AUDIOBRIDGE_BIN=""
+DRY_RUN=0
+
+usage() {
+    cat <<'EOF'
+Usage: install-sender.sh --profile <lan|tailscale-e2e|tailscale-vban> --peer-ip <ipv4> [OPTIONS]
+
+Install user-space AudioBridge sender configuration for Linux (PipeWire virtual sink + systemd).
+Creates the "AudioBridge Remote Speakers" virtual sink so you can select it in KDE/GNOME
+Sound Settings to stream audio to your Mac without leaking audio to local PC speakers.
+Requires ZERO sudo. All configs and keys are written with mode 0600 (umask 077).
+
+Options:
+  --profile <profile>       Transport profile: lan | tailscale-e2e | tailscale-vban (required)
+  --peer-ip <ipv4>          Destination peer IPv4 address (required; must be 100.64.0.0/10 for Tailscale)
+  --bind-ip <ipv4>          Optional local source IPv4 address to bind (must be 100.64.0.0/10 for Tailscale)
+  --port <port>             Destination UDP port (default: 6981 for AB01 AEAD, 6980 for tailscale-vban)
+  --sink <name>             Capture source/virtual sink name (default: audiobridge-remote-sink)
+  --stream-name <name>      Stream name [A-Za-z0-9_-]{1,16} (default: AudioBridge)
+  --key-file <path>         Path to 0600 PSK file for lan/tailscale-e2e (default: ~/.config/audiobridge/peer.key)
+  --audiobridge-bin <path>  Path to audiobridge binary (default: auto-detect or ~/.local/bin/audiobridge)
+  --dry-run                 Validate inputs and print planned files without writing anything
+  -h, --help                Show this help message and exit
+
+Examples:
+  # Direct LAN (Linux -> macOS with mandatory AB01 AEAD encryption):
+  ./install-sender.sh --profile lan --peer-ip 192.168.1.42
+
+  # Tailscale E2E (Linux -> macOS with WireGuard + AB01 AEAD):
+  ./install-sender.sh --profile tailscale-e2e --bind-ip 100.64.0.10 --peer-ip 100.64.0.20
+EOF
+}
+
+die() {
+    printf 'Error: %s\n' "$1" >&2
+    exit 1
+}
+
+validate_ipv4() {
+    local ip="$1"
+    local label="$2"
+    if [[ ! "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        die "Invalid IPv4 address for ${label}: '${ip}'"
+    fi
+    local o1="${BASH_REMATCH[1]}"
+    local o2="${BASH_REMATCH[2]}"
+    local o3="${BASH_REMATCH[3]}"
+    local o4="${BASH_REMATCH[4]}"
+    local o
+    for o in "$o1" "$o2" "$o3" "$o4"; do
+        if [[ "$o" =~ ^0[0-9]+$ ]]; then
+            die "Invalid IPv4 address (leading zeros) for ${label}: '${ip}'"
+        fi
+        if (( o < 0 || o > 255 )); then
+            die "Invalid IPv4 octet out of range for ${label}: '${ip}'"
+        fi
+    done
+    if [[ "$ip" == "0.0.0.0" || "$ip" == "255.255.255.255" ]]; then
+        die "Wildcard/broadcast address not allowed for ${label}: '${ip}'"
+    fi
+}
+
+validate_tailscale_ip() {
+    local ip="$1"
+    local label="$2"
+    validate_ipv4 "$ip" "$label"
+    local o1 o2 _rest
+    IFS='.' read -r o1 o2 _rest <<< "$ip"
+    if (( o1 != 100 || o2 < 64 || o2 > 127 )); then
+        die "${label} ('${ip}') must be a Tailscale CGNAT address (100.64.0.0/10) for profile '${PROFILE}'"
+    fi
+}
+
+validate_port() {
+    local p="$1"
+    local label="$2"
+    if [[ ! "$p" =~ ^[0-9]{4,5}$ ]] || (( p < 1024 || p > 65535 )); then
+        die "Invalid port for ${label}: '${p}' (must be 1024..65535)"
+    fi
+}
+
+validate_sink() {
+    local s="$1"
+    if [[ -z "$s" || ${#s} -gt 256 ]]; then
+        die "Invalid --sink length (must be 1..256 chars)"
+    fi
+    if [[ ! "$s" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+        die "Invalid --sink '${s}': must match ^[A-Za-z0-9._:-]+$ (quotes, braces, spaces, and shell metacharacters are forbidden)"
+    fi
+    if [[ "$s" == *".."* ]]; then
+        die "Invalid --sink '${s}': path traversal sequence '..' is forbidden"
+    fi
+}
+
+validate_stream_name() {
+    local n="$1"
+    if [[ ! "$n" =~ ^[A-Za-z0-9_-]{1,16}$ ]]; then
+        die "Invalid --stream-name '${n}': must match ^[A-Za-z0-9_-]{1,16}$"
+    fi
+}
+
+validate_safe_path() {
+    local p="$1"
+    local label="$2"
+    if [[ -z "$p" ]]; then
+        die "${label} cannot be empty"
+    fi
+    if [[ "$p" == *$'\n'* || "$p" == *$'\r'* || "$p" == *'"'* || "$p" == *"'"* || "$p" == *';'* || "$p" == *'`'* ]]; then
+        die "Invalid characters in ${label}"
+    fi
+}
+
+render_template() {
+    local tmpl_file="$1"
+    [[ -f "$tmpl_file" ]] || die "Missing template file: ${tmpl_file}"
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line//__BIND_IP__/$BIND_IP}"
+        line="${line//__PEER_IP__/$PEER_IP}"
+        line="${line//__PORT__/$PORT}"
+        line="${line//__SINK__/$SINK}"
+        line="${line//__STREAM_NAME__/$STREAM_NAME}"
+        line="${line//__AUDIOBRIDGE_BIN__/$AUDIOBRIDGE_BIN}"
+        printf '%s\n' "$line"
+    done < "$tmpl_file"
+}
+
+render_sender_toml() {
+    cat <<EOF
+# AudioBridge Sender Configuration (mode 0600)
+profile = "${PROFILE}"
+peer_ip = "${PEER_IP}"
+port = ${PORT}
+EOF
+    if [[ -n "$BIND_IP" ]]; then
+        printf 'bind_ip = "%s"\n' "$BIND_IP"
+    fi
+    if [[ "$PROFILE" != "tailscale-vban" ]]; then
+        printf 'key_file = "%s"\n' "$KEY_FILE"
+    fi
+    cat <<EOF
+stream_name = "${STREAM_NAME}"
+capture_source = "${SINK}.monitor"
+sample_rate = 48000
+channels = 2
+frame_count = 256
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --profile)
+            [[ $# -ge 2 ]] || die "--profile requires a value"
+            PROFILE="$2"
+            shift 2
+            ;;
+        --bind-ip)
+            [[ $# -ge 2 ]] || die "--bind-ip requires a value"
+            BIND_IP="$2"
+            shift 2
+            ;;
+        --peer-ip)
+            [[ $# -ge 2 ]] || die "--peer-ip requires a value"
+            PEER_IP="$2"
+            shift 2
+            ;;
+        --port)
+            [[ $# -ge 2 ]] || die "--port requires a value"
+            PORT="$2"
+            shift 2
+            ;;
+        --sink)
+            [[ $# -ge 2 ]] || die "--sink requires a value"
+            SINK="$2"
+            shift 2
+            ;;
+        --stream-name)
+            [[ $# -ge 2 ]] || die "--stream-name requires a value"
+            STREAM_NAME="$2"
+            shift 2
+            ;;
+        --key-file)
+            [[ $# -ge 2 ]] || die "--key-file requires a value"
+            KEY_FILE="$2"
+            shift 2
+            ;;
+        --audiobridge-bin)
+            [[ $# -ge 2 ]] || die "--audiobridge-bin requires a value"
+            AUDIOBRIDGE_BIN="$2"
+            shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "Unknown argument: $1 (use --help for usage)"
+            ;;
+    esac
+done
+
+# Validate profile
+case "$PROFILE" in
+    lan|tailscale-e2e|tailscale-vban) ;;
+    "") die "--profile is required (lan | tailscale-e2e | tailscale-vban)" ;;
+    *)  die "Invalid --profile '${PROFILE}': expected lan, tailscale-e2e, or tailscale-vban" ;;
+esac
+
+# Validate IPs
+[[ -n "$PEER_IP" ]] || die "--peer-ip is required"
+if [[ "$PROFILE" == "tailscale-e2e" || "$PROFILE" == "tailscale-vban" ]]; then
+    validate_tailscale_ip "$PEER_IP" "--peer-ip"
+    if [[ -n "$BIND_IP" ]]; then
+        validate_tailscale_ip "$BIND_IP" "--bind-ip"
+    fi
+else
+    validate_ipv4 "$PEER_IP" "--peer-ip"
+    if [[ -n "$BIND_IP" ]]; then
+        validate_ipv4 "$BIND_IP" "--bind-ip"
+    fi
+fi
+
+# Defaults & validation for port
+if [[ -z "$PORT" ]]; then
+    if [[ "$PROFILE" == "tailscale-vban" ]]; then
+        PORT="6980"
+    else
+        PORT="6981"
+    fi
+fi
+validate_port "$PORT" "--port"
+
+# Validate sink & stream name
+validate_sink "$SINK"
+validate_stream_name "$STREAM_NAME"
+
+CONFIG_DIR="${HOME}/.config/audiobridge"
+PW_CONF_DIR="${HOME}/.config/pipewire/pipewire.conf.d"
+SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
+
+if [[ "$PROFILE" != "tailscale-vban" ]]; then
+    if [[ -z "$KEY_FILE" ]]; then
+        KEY_FILE="${CONFIG_DIR}/peer.key"
+    fi
+    validate_safe_path "$KEY_FILE" "--key-file"
+fi
+
+if [[ -z "$AUDIOBRIDGE_BIN" ]]; then
+    if command -v audiobridge >/dev/null 2>&1; then
+        AUDIOBRIDGE_BIN="$(command -v audiobridge)"
+    else
+        AUDIOBRIDGE_BIN="${HOME}/.local/bin/audiobridge"
+    fi
+fi
+validate_safe_path "$AUDIOBRIDGE_BIN" "--audiobridge-bin"
+
+if (( DRY_RUN == 1 )); then
+    printf '[dry-run] AudioBridge Linux Sender Install Plan\n'
+    printf '  Profile:        %s\n' "$PROFILE"
+    printf '  Peer IP:        %s:%s\n' "$PEER_IP" "$PORT"
+    printf '  Bind IP:        %s\n' "${BIND_IP:-<OS route>}"
+    printf '  Virtual Sink:   %s (capture: %s.monitor)\n' "$SINK" "$SINK"
+    printf '  Stream Name:    %s\n' "$STREAM_NAME"
+    if [[ "$PROFILE" != "tailscale-vban" ]]; then
+        printf '  Key File:       %s (0600; secret never printed)\n' "$KEY_FILE"
+    fi
+    printf '  Binary:         %s\n' "$AUDIOBRIDGE_BIN"
+    printf '  Would write:    %s/sender.toml (0600)\n' "$CONFIG_DIR"
+    printf '  Would write:    %s/90-audiobridge-virtual-sink.conf (0600)\n' "$PW_CONF_DIR"
+    printf '  Would write:    %s/audiobridge-send.service (0600)\n\n' "$SYSTEMD_USER_DIR"
+    printf -- '--- %s/sender.toml ---\n' "$CONFIG_DIR"
+    render_sender_toml
+    printf '\n--- %s/90-audiobridge-virtual-sink.conf ---\n' "$PW_CONF_DIR"
+    render_template "${TEMPLATE_DIR}/pipewire-virtual-sink.conf.tmpl"
+    printf '\n--- %s/audiobridge-send.service ---\n' "$SYSTEMD_USER_DIR"
+    render_template "${TEMPLATE_DIR}/audiobridge-send.service.tmpl"
+    exit 0
+fi
+
+mkdir -p "$CONFIG_DIR" "$PW_CONF_DIR" "$SYSTEMD_USER_DIR"
+chmod 700 "$CONFIG_DIR"
+
+if [[ "$PROFILE" != "tailscale-vban" ]]; then
+    if [[ ! -f "$KEY_FILE" ]]; then
+        mkdir -p "$(dirname "$KEY_FILE")"
+        if [[ -x "$AUDIOBRIDGE_BIN" ]]; then
+            "$AUDIOBRIDGE_BIN" keygen --output "$KEY_FILE" >/dev/null
+        else
+            head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n' > "$KEY_FILE"
+        fi
+        chmod 600 "$KEY_FILE"
+        printf 'Generated new 256-bit PSK at %s (mode 0600). Transfer it out-of-band to your receiver.\n' "$KEY_FILE"
+    else
+        chmod 600 "$KEY_FILE"
+        printf 'Using existing PSK at %s (verified mode 0600).\n' "$KEY_FILE"
+    fi
+fi
+
+TOML_TARGET="${CONFIG_DIR}/sender.toml"
+PW_TARGET="${PW_CONF_DIR}/90-audiobridge-virtual-sink.conf"
+UNIT_TARGET="${SYSTEMD_USER_DIR}/audiobridge-send.service"
+
+render_sender_toml > "$TOML_TARGET"
+chmod 600 "$TOML_TARGET"
+
+render_template "${TEMPLATE_DIR}/pipewire-virtual-sink.conf.tmpl" > "$PW_TARGET"
+chmod 600 "$PW_TARGET"
+
+render_template "${TEMPLATE_DIR}/audiobridge-send.service.tmpl" > "$UNIT_TARGET"
+chmod 600 "$UNIT_TARGET"
+
+printf 'Installed sender config:    %s\n' "$TOML_TARGET"
+printf 'Installed PipeWire sink:    %s\n' "$PW_TARGET"
+printf 'Installed systemd service:  %s\n' "$UNIT_TARGET"
+
+if command -v systemctl >/dev/null 2>&1 && systemctl --user status pipewire.service >/dev/null 2>&1; then
+    systemctl --user daemon-reload
+    systemctl --user restart pipewire.service
+    systemctl --user enable --now audiobridge-send.service
+    printf 'Enabled and started audiobridge-send.service.\n'
+    printf 'Select "AudioBridge Remote Speakers" in KDE/GNOME Sound Settings to stream audio.\n'
+else
+    printf 'Next steps:\n'
+    printf '  systemctl --user daemon-reload\n'
+    printf '  systemctl --user restart pipewire.service\n'
+    printf '  systemctl --user enable --now audiobridge-send.service\n'
+    printf '  Select "AudioBridge Remote Speakers" in KDE/GNOME Sound Settings.\n'
+fi

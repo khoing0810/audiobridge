@@ -1,0 +1,115 @@
+{
+  "ab01_vectors": [
+    {
+      "channels": 2,
+      "ciphertext_hex": "950ffe5715d24535916691a9b62d9b1d",
+      "expected_opened_pcm_hex": "0000e80318fc004000c0ff7f00802a00",
+      "flags": 0,
+      "frame_count": 4,
+      "header_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000",
+      "name": "ab01_audio_s16le_48k_2ch_4frames",
+      "nonce_hex": "000000000100000000000000",
+      "packet_type": 1,
+      "plaintext_pcm_hex": "0000e80318fc004000c0ff7f00802a00",
+      "sample_format": 1,
+      "sample_rate": 48000,
+      "sequence": 1,
+      "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "tag_hex": "baf19e1bba94d1b977647a3a25d43444",
+      "timestamp_sec": 1765680000,
+      "wire_packet_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+    },
+    {
+      "channels": 2,
+      "ciphertext_hex": "184beece8a44b7eee39bd36f6960f736",
+      "expected_opened_pcm_hex": "00000000000000000000000000000000",
+      "flags": 1,
+      "frame_count": 2,
+      "header_hex": "414230310102020280bb000002000100a0a1a2a3a4a5a6a7a8a9aaabacadaeaf2a0000000000000085233e6900000000",
+      "name": "ab01_test_tone_f32le_48k_2ch_2frames_muted",
+      "nonce_hex": "000000002a00000000000000",
+      "packet_type": 2,
+      "plaintext_pcm_hex": "0000803e000080be0000003f000000bf",
+      "sample_format": 2,
+      "sample_rate": 48000,
+      "sequence": 42,
+      "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "tag_hex": "0d7a315c0a1bd8d6733e057ac1b3bfaf",
+      "timestamp_sec": 1765680005,
+      "wire_packet_hex": "414230310102020280bb000002000100a0a1a2a3a4a5a6a7a8a9aaabacadaeaf2a0000000000000085233e6900000000184beece8a44b7eee39bd36f6960f7360d7a315c0a1bd8d6733e057ac1b3bfaf"
+    },
+    {
+      "channels": 2,
+      "ciphertext_hex": "",
+      "expected_opened_pcm_hex": "",
+      "flags": 0,
+      "frame_count": 0,
+      "header_hex": "414230310103010280bb000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf64000000000000008a233e6900000000",
+      "name": "ab01_keepalive_0frames",
+      "nonce_hex": "000000006400000000000000",
+      "packet_type": 3,
+      "plaintext_pcm_hex": "",
+      "sample_format": 1,
+      "sample_rate": 48000,
+      "sequence": 100,
+      "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "tag_hex": "2f399d5ed247773523e47033d80b978f",
+      "timestamp_sec": 1765680010,
+      "wire_packet_hex": "414230310103010280bb000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf64000000000000008a233e69000000002f399d5ed247773523e47033d80b978f"
+    }
+  ],
+  "hkdf_info_ascii": "audiobridge-ab01-session-key-v1",
+  "key_material": {
+    "psk_base64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "psk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "session_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "session_key_hex": "b19486487c90b8da934aee0707a189b4783389255cb6f58fab8760bcecb6e750"
+  },
+  "negative_ab01_vectors": [
+    {
+      "expected_failure": "authentication_failed",
+      "name": "flipped_aad_timestamp_bit",
+      "now_unix_sec": 1765680000,
+      "wire_packet_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000081233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+    },
+    {
+      "expected_failure": "authentication_failed",
+      "name": "flipped_ciphertext_bit",
+      "now_unix_sec": 1765680000,
+      "wire_packet_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000150ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+    },
+    {
+      "expected_failure": "authentication_failed",
+      "name": "flipped_poly1305_tag_bit",
+      "now_unix_sec": 1765680000,
+      "wire_packet_hex": "414230310101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43445"
+    },
+    {
+      "expected_failure": "invalid_magic",
+      "name": "invalid_magic",
+      "now_unix_sec": 1765680000,
+      "wire_packet_hex": "414230320101010280bb000004000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+    },
+    {
+      "expected_failure": "reserved_flags_set",
+      "name": "reserved_flag_bit_set",
+      "now_unix_sec": 1765680000,
+      "wire_packet_hex": "414230310101010280bb000004000200a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010000000000000080233e6900000000950ffe5715d24535916691a9b62d9b1dbaf19e1bba94d1b977647a3a25d43444"
+    }
+  ],
+  "spec_version": "1.0",
+  "vban_vectors": [
+    {
+      "channels": 2,
+      "frame_count": 4,
+      "header_hex": "5642414e03030101417564696f427269646765000000000007000000",
+      "name": "vban_s16le_48k_2ch_4frames",
+      "nu_frame": 7,
+      "plaintext_pcm_hex": "0000e80318fc004000c0ff7f00802a00",
+      "sample_format_bit": 1,
+      "sample_rate": 48000,
+      "stream_name": "AudioBridge",
+      "wire_packet_hex": "5642414e03030101417564696f4272696467650000000000070000000000e80318fc004000c0ff7f00802a00"
+    }
+  ]
+}
